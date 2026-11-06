@@ -5,6 +5,7 @@ package server
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"log"
@@ -44,14 +45,16 @@ type server struct {
 }
 
 // New returns an http.Handler serving /api/* plus the embedded frontend in
-// dist ("/" → index.html). If initialPath is non-empty it is loaded
-// asynchronously in the background and becomes the current doc once ready.
-func New(dist fs.FS, headless bool, initialPath string, hooks Hooks) http.Handler {
-	s := &server{headless: headless, hooks: hooks}
+// dist ("/" → index.html). initial is the already-built doc this instance
+// opens with (built by main from the launch flags); nil = welcome screen.
+func New(dist fs.FS, headless bool, initial *office.Doc, hooks Hooks) http.Handler {
+	s := &server{headless: headless, hooks: hooks, cur: initial}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/state", s.handleState)
 	mux.HandleFunc("POST /api/dialog-open", s.handleDialogOpen)
+	mux.HandleFunc("POST /api/spawn", s.handleSpawn)
+	mux.HandleFunc("POST /api/import-temp", s.handleImportTemp)
 	mux.HandleFunc("POST /api/open", s.handleOpen)
 	mux.HandleFunc("POST /api/open-bytes", s.handleOpenBytes)
 	mux.HandleFunc("POST /api/dialog-save-as", s.handleDialogSaveAs)
@@ -61,20 +64,6 @@ func New(dist fs.FS, headless bool, initialPath string, hooks Hooks) http.Handle
 	mux.HandleFunc("POST /api/clipboard", s.handleClipboardSet)
 	mux.HandleFunc("POST /api/quit", s.handleQuit)
 	mux.Handle("/", http.FileServerFS(dist))
-
-	if initialPath != "" {
-		go func() {
-			doc, err := office.Load(initialPath)
-			if err != nil {
-				log.Printf("goffice: initial open %q failed: %v", initialPath, err)
-				return
-			}
-			s.mu.Lock()
-			s.cur = doc
-			s.mu.Unlock()
-			log.Printf("goffice: opened %s", initialPath)
-		}()
-	}
 
 	return mux
 }
@@ -145,16 +134,23 @@ func (s *server) handleState(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, doc)
 }
 
-// POST /api/dialog-open → Doc | {"cancelled":true}
-// Headless dev mode: accepts {"path":...} in the body as a fallback.
+// POST /api/dialog-open {pickOnly?} → Doc | {"path"} | {"cancelled":true}
+// pickOnly: return the chosen path without loading (frontend hands it to
+// /api/spawn). Headless dev mode: {"path":...} in the body stands in for
+// the dialog result — pickOnly echoes it back, otherwise it is loaded.
 func (s *server) handleDialogOpen(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Path     string `json:"path"`
+		PickOnly bool   `json:"pickOnly"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
 	if s.headless || s.hooks.OpenDialog == nil {
-		var body struct {
-			Path string `json:"path"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&body)
 		if body.Path == "" {
 			writeErrMsg(w, http.StatusBadRequest, "no window")
+			return
+		}
+		if body.PickOnly {
+			writeJSON(w, http.StatusOK, map[string]any{"path": body.Path})
 			return
 		}
 		s.openPath(w, body.Path)
@@ -169,7 +165,76 @@ func (s *server) handleDialogOpen(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"cancelled": true})
 		return
 	}
+	if body.PickOnly {
+		writeJSON(w, http.StatusOK, map[string]any{"path": path})
+		return
+	}
 	s.openPath(w, path)
+}
+
+// POST /api/spawn {path?, import?, blank?} → {} — launches a NEW app
+// instance/window (multi-window = multi-process). Headless mode can't
+// spawn; returns {"url":"/"} so the frontend can window.open instead.
+func (s *server) handleSpawn(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Path   string `json:"path"`
+		Import bool   `json:"import"`
+		Blank  bool   `json:"blank"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if s.headless {
+		writeJSON(w, http.StatusOK, map[string]any{"url": "/"})
+		return
+	}
+	var argv []string
+	switch {
+	case body.Blank:
+		argv = []string{"--new"}
+	case body.Import && body.Path != "":
+		argv = []string{"--import", body.Path}
+	case body.Path != "":
+		argv = []string{body.Path}
+	}
+	if err := spawnSelf(argv); err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{})
+}
+
+// POST /api/import-temp?name=x → {"path"} — writes dropped-file bytes to a
+// temp file so another instance can open them via --import (Path "" ⇒
+// save-as required).
+func (s *server) handleImportTemp(w http.ResponseWriter, r *http.Request) {
+	name := r.URL.Query().Get("name")
+	if name == "" {
+		writeErrMsg(w, http.StatusBadRequest, "missing name query param")
+		return
+	}
+	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxUploadBytes))
+	if err != nil {
+		var mbe *http.MaxBytesError
+		if errors.As(err, &mbe) {
+			writeErrMsg(w, http.StatusRequestEntityTooLarge, "file exceeds 100MB limit")
+			return
+		}
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	dir := filepath.Join(os.TempDir(), "goffice-import")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	path := filepath.Join(dir, fmt.Sprintf("%d-%s", os.Getpid(), sanitize(name)))
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"path": path})
 }
 
 // POST /api/open {"path"} → Doc
@@ -330,4 +395,47 @@ func (s *server) handleQuit(w http.ResponseWriter, r *http.Request) {
 		}
 		s.hooks.Quit()
 	})
+}
+
+// spawnSelf launches a new app instance (multi-window = multi-process).
+// Inside a .app bundle it uses `open -na` so macOS spawns a separate
+// process; otherwise it re-execs the current binary. The child is not
+// waited on — it outlives this call independently.
+func spawnSelf(argv []string) error {
+	exe, _ := os.Executable()
+	if bundle := enclosingBundle(exe); bundle != "" {
+		args := append([]string{"-na", bundle, "--args"}, argv...)
+		return exec.Command("open", args...).Run()
+	}
+	cmd := exec.Command(exe, argv...)
+	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	return cmd.Start()
+}
+
+// enclosingBundle walks up from exe (…/GOffice.app/Contents/MacOS/goffice)
+// looking for the directory containing Contents/Info.plist — i.e. the .app
+// bundle root. "" when the binary is not inside a bundle.
+func enclosingBundle(exe string) string {
+	dir := filepath.Dir(exe)
+	for i := 0; i < 5; i++ {
+		if _, err := os.Stat(filepath.Join(dir, "Contents", "Info.plist")); err == nil {
+			return dir
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+	return ""
+}
+
+// sanitize reduces a client-supplied file name to its base element so the
+// temp path can't escape the import dir.
+func sanitize(name string) string {
+	base := filepath.Base(name)
+	if base == "." || base == "/" || base == `\` {
+		return "file"
+	}
+	return base
 }

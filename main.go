@@ -1,9 +1,12 @@
 // GOffice — minimal office viewer/editor: embedded web frontend served over a
-// loopback HTTP API, displayed in a native webview window.
+// loopback HTTP API, displayed in a native webview window. Multi-window =
+// multi-process: extra windows are spawned via /api/spawn (see server).
 //
 // Usage:
 //
 //	goffice [file.xlsx|file.docx|file.csv]   open app window (optional file)
+//	goffice --new                            open app window with a blank xlsx
+//	goffice --import file.xlsx               open file as a temp import (save-as)
 //	goffice --serve :8080 [file]             dev mode: HTTP server only, no window
 package main
 
@@ -16,6 +19,7 @@ import (
 	"net/http"
 	"path/filepath"
 
+	"goffice/internal/office"
 	"goffice/internal/server"
 	"goffice/web"
 
@@ -24,15 +28,11 @@ import (
 
 func main() {
 	serve := flag.String("serve", "", "dev mode: serve HTTP at ADDR only (e.g. :8080), no window")
+	newDoc := flag.Bool("new", false, "start with a blank xlsx doc")
+	importDoc := flag.Bool("import", false, "open PATH as a temp import (Doc.Path \"\", save-as required)")
 	flag.Parse()
 
-	// First non-flag argument is a file to open on launch.
-	initialPath := flag.Arg(0)
-	if initialPath != "" {
-		if abs, err := filepath.Abs(initialPath); err == nil {
-			initialPath = abs
-		}
-	}
+	initialDoc := buildInitialDoc(*newDoc, *importDoc, flag.Arg(0))
 
 	dist, err := fs.Sub(web.Dist, "dist")
 	if err != nil {
@@ -40,7 +40,7 @@ func main() {
 	}
 
 	if *serve != "" {
-		serveOnly(dist, *serve, initialPath)
+		serveOnly(dist, *serve, initialDoc)
 		return
 	}
 
@@ -69,7 +69,7 @@ func main() {
 	}
 
 	go func() {
-		if err := http.Serve(ln, server.New(dist, false, initialPath, hooks)); err != nil {
+		if err := http.Serve(ln, server.New(dist, false, initialDoc, hooks)); err != nil {
 			log.Fatalf("http: %v", err)
 		}
 	}()
@@ -81,13 +81,41 @@ func main() {
 }
 
 // serveOnly runs the HTTP API + static frontend without a window (headless).
-func serveOnly(dist fs.FS, addr, initialPath string) {
+func serveOnly(dist fs.FS, addr string, initial *office.Doc) {
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		log.Fatalf("listen %s: %v", addr, err)
 	}
 	fmt.Printf("serving http://%s\n", displayAddr(ln.Addr().String()))
-	log.Fatal(http.Serve(ln, server.New(dist, true, initialPath, server.Hooks{})))
+	log.Fatal(http.Serve(ln, server.New(dist, true, initial, server.Hooks{})))
+}
+
+// buildInitialDoc constructs the doc this instance starts with, per the
+// launch flags: --new → blank xlsx; --import PATH → loaded with Path ""
+// (temp import, save-as required); plain PATH → loaded; none → nil.
+// Load failures are logged and degrade to nil (welcome screen).
+func buildInitialDoc(newDoc, importDoc bool, path string) *office.Doc {
+	if newDoc {
+		return office.BlankXLSX()
+	}
+	if path == "" {
+		return nil
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		log.Printf("goffice: resolve %q: %v", path, err)
+		return nil
+	}
+	doc, err := office.Load(abs)
+	if err != nil {
+		log.Printf("goffice: initial open %q failed: %v", abs, err)
+		return nil
+	}
+	if importDoc {
+		doc.Path = ""
+	}
+	log.Printf("goffice: opened %s", abs)
+	return doc
 }
 
 // displayAddr prettifies ":8080"-style addresses for the log line.

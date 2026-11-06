@@ -122,7 +122,9 @@ All under same origin as the embedded UI. JSON in/out. Errors: `{"error":"msg"}`
 | Method | Path | Body → Response |
 |---|---|---|
 | GET | `/api/state` | → `Doc \| {doc:null}` — currently open doc |
-| POST | `/api/dialog-open` | → `Doc` — runs NSOpenPanel on the UI thread (webview `Dispatch`), loads chosen file; `{cancelled:true}` on cancel |
+| POST | `/api/spawn` | `{path}` or `{import:true,path}` or `{blank:true}` → `{}` — launches a NEW app instance/window (multi-window = multi-process). Headless → `{url:"/"}` for `window.open`. |
+| POST | `/api/import-temp?name=x` | raw bytes → `{path}` — writes dropped-file bytes to temp dir so another instance can open them (`--import` flag ⇒ opened with Path "" ⇒ save-as required) |
+| POST | `/api/dialog-open` | `{pickOnly?:bool}` — runs NSOpenPanel on the UI thread (webview `Dispatch`). Default: loads chosen file → `Doc`. pickOnly → `{path}` without loading. `{cancelled:true}` on cancel |
 | POST | `/api/open` | `{path}` → `Doc` |
 | POST | `/api/open-bytes?name=x.xlsx` | raw bytes → `Doc` (Path:"" ⇒ save requires save-as) |
 | POST | `/api/dialog-save-as?name=x.xlsx` | → `{path}` or `{cancelled:true}` |
@@ -134,7 +136,11 @@ All under same origin as the embedded UI. JSON in/out. Errors: `{"error":"msg"}`
 
 Server keeps `state{kind, path}` for the open doc. Server constructor takes `dispatch func(func())` so dialogs run on the GUI thread (pass `w.Dispatch`; for `--serve` headless mode pass direct-run func and make dialogs return `{error:"no window"}` — but in serve mode dialog-open can instead accept `{path}` already provided by frontend).
 
-`main.go`: flags `--serve :PORT` (dev: server only, print URL) else start server on `127.0.0.1:0`, create webview (title "GOffice", ~1200x800), `Navigate` to the URL, `Run()`, exit. `os.Args[1]` non-flag arg = file path to open on launch. Embed `web/dist` with `embed.FS`.
+`main.go`: flags `--serve :PORT` (dev: server only, print URL); `--new` → start with a blank xlsx doc (`office.BlankXLSX()`); `--import PATH` → load PATH but set `Doc.Path=""` (temp-imported file, save-as required); else first non-flag arg = path to open. Normal mode: server on `127.0.0.1:0`, webview (title "GOffice", ~1200x800), `Navigate`, `Run()`. `server.New` takes the already-built `*office.Doc` (or nil). Embed `web/dist` with `embed.FS`.
+
+Spawn rules (server): find enclosing `.app` bundle by walking up from `os.Executable()` (dir containing `Contents/Info.plist`); bundle found → `open -na <bundle> --args <argv>`; else `exec` self with same argv. argv: blank→`--new`; import→`--import <path>`; plain→`<path>`.
+
+Multi-window rule (frontend): when the current window already shows a doc, 打开/拖入/新建 spawn a new instance instead of replacing it; an empty welcome window loads in place.
 
 ## Frontend ↔ backend notes
 

@@ -343,15 +343,26 @@ function welcome(): void {
   const btn = document.createElement("button");
   btn.textContent = "打开文件";
   btn.onclick = openDialog;
+  const btnNew = document.createElement("button");
+  btnNew.textContent = "新建表格";
+  btnNew.onclick = () => void newDoc();
   const hint = document.createElement("div");
   hint.textContent = "支持 .xlsx / .csv / .docx，可直接拖拽文件到窗口";
-  w.append(logo, btn, hint);
+  w.append(logo, btn, btnNew, hint);
   main.appendChild(w);
   refreshTitle();
 }
 
 async function openDialog(): Promise<void> {
   try {
+    if (store.doc) {
+      // this window keeps its doc — pick a path and open it in a new window
+      const r = await api.dialogPick();
+      if (r.cancelled || !r.path) return;
+      await api.spawn({ path: r.path });
+      status("已在新窗口打开");
+      return;
+    }
     const r = await api.dialogOpen();
     if ("cancelled" in r) return;
     render(r);
@@ -360,9 +371,15 @@ async function openDialog(): Promise<void> {
   }
 }
 
-function newDoc(): void {
-  if (store.dirty) {
-    status("有未保存的修改，请先保存", true);
+async function newDoc(): Promise<void> {
+  if (store.doc) {
+    // this window keeps its doc — spawn a blank workbook in a new window
+    try {
+      await api.spawn({ blank: true });
+      status("已在新窗口新建");
+    } catch (e) {
+      status(errMsg(e), true);
+    }
     return;
   }
   const cells = emptyGrid(50, 10).map((r) => r.map((v) => ({ v })));
@@ -626,6 +643,15 @@ window.addEventListener("drop", (e) => {
   e.preventDefault();
   const f = e.dataTransfer?.files?.[0];
   if (!f) return;
+  if (store.doc) {
+    // this window keeps its doc — stage bytes to temp, open in a new window
+    f.arrayBuffer()
+      .then((buf) => api.importTemp(f.name, buf))
+      .then(({ path }) => api.spawn({ path, import: true }))
+      .then(() => status("已在新窗口打开"))
+      .catch((err) => status(errMsg(err), true));
+    return;
+  }
   f.arrayBuffer()
     .then((buf) => api.openBytes(f.name, buf))
     .then(render)
@@ -644,7 +670,7 @@ window.addEventListener("beforeunload", (e) => {
 $("btn-open").onclick = () => void openDialog();
 $("btn-save").onclick = () => void saveDoc(false);
 $("btn-saveas").onclick = () => void saveDoc(true);
-$("btn-new").onclick = newDoc;
+$("btn-new").onclick = () => void newDoc();
 
 api
   .state()

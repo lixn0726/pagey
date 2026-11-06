@@ -84,6 +84,26 @@ export const state = async (): Promise<Doc | null> => {
 
 export const dialogOpen = () => post<Doc | { cancelled: true }>("/api/dialog-open");
 
+// pickOnly variant: returns the chosen path without loading it into this window
+export const dialogPick = () =>
+  post<{ path?: string; cancelled?: true }>("/api/dialog-open", { pickOnly: true });
+
+// launch a NEW app instance/window (multi-window = multi-process).
+// Headless servers answer {url}; we open it as a new browser window here.
+export type SpawnArgs = { path: string; import?: boolean } | { blank: true };
+export const spawn = async (args: SpawnArgs): Promise<void> => {
+  const r = await post<Record<string, never> | { url: string }>("/api/spawn", args);
+  if ("url" in r) window.open(r.url, "_blank");
+};
+
+// stage dropped-file bytes to a temp path so another instance can --import it
+// (imported docs get Path "" → save-as required)
+export const importTemp = (name: string, data: ArrayBuffer) =>
+  req<{ path: string }>(`/api/import-temp?name=${encodeURIComponent(name)}`, {
+    method: "POST",
+    body: data,
+  });
+
 export const open = (path: string) => post<Doc>("/api/open", { path });
 
 export const openBytes = (name: string, data: ArrayBuffer) =>
