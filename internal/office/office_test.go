@@ -1,0 +1,197 @@
+package office
+
+import (
+	"archive/zip"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/xuri/excelize/v2"
+)
+
+func blockText(b Block) string {
+	s := ""
+	for _, sg := range b.Segs {
+		s += sg.T
+	}
+	return s
+}
+
+func TestXLSX(t *testing.T) {
+	path := filepath.Join(os.TempDir(), "goffice_test.xlsx")
+	f := excelize.NewFile()
+	f.SetCellValue("Sheet1", "A1", "hello")
+	f.SetCellValue("Sheet1", "B2", 42)
+	f.SetCellValue("Sheet1", "C1", "x")
+	sid, err := f.NewStyle(&excelize.Style{
+		Font:      &excelize.Font{Bold: true, Size: 14, Color: "FF0000"},
+		Fill:      excelize.Fill{Type: "pattern", Pattern: 1, Color: []string{"FFFF00"}},
+		Alignment: &excelize.Alignment{Horizontal: "center", WrapText: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.SetCellStyle("Sheet1", "A1", "A1", sid); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.MergeCell("Sheet1", "C1", "D2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.SaveAs(path); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	defer os.Remove(path)
+
+	doc, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if doc.Kind != KindXLSX || doc.Name != "goffice_test.xlsx" || doc.Path != path {
+		t.Fatalf("bad doc meta: %+v", doc)
+	}
+	if len(doc.Sheets) != 1 {
+		t.Fatalf("sheets=%d", len(doc.Sheets))
+	}
+	sh := doc.Sheets[0]
+	if len(sh.Cells) != 2 || len(sh.Cells[0]) != 4 {
+		t.Fatalf("grid=%dx%d", len(sh.Cells), len(sh.Cells[0]))
+	}
+	if sh.Cells[0][0].V != "hello" || sh.Cells[1][1].V != "42" || sh.Cells[0][2].V != "x" {
+		t.Fatalf("values: %q %q %q", sh.Cells[0][0].V, sh.Cells[1][1].V, sh.Cells[0][2].V)
+	}
+	s := sh.Cells[0][0].S
+	if s == nil || !s.Bold || !s.Wrap || s.Align != "center" || s.Size != 14 || s.Color != "#ff0000" || s.Bg != "#ffff00" {
+		t.Fatalf("style: %+v", s)
+	}
+	if sh.Cells[1][0].S != nil {
+		t.Fatalf("unexpected style on empty cell: %+v", sh.Cells[1][0].S)
+	}
+	if len(sh.Merges) != 1 || sh.Merges[0] != (Merge{R: 0, C: 2, RS: 2, CS: 2}) {
+		t.Fatalf("merges: %+v", sh.Merges)
+	}
+	if len(sh.ColWidths) != 4 || sh.ColWidths[0] <= 0 {
+		t.Fatalf("colWidths: %v", sh.ColWidths)
+	}
+}
+
+const docxXML = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+<w:body>
+<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Title</w:t></w:r></w:p>
+<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>Hello</w:t></w:r><w:r><w:t>World</w:t></w:r></w:p>
+<w:tbl><w:tr><w:tc><w:p><w:r><w:t>a</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>b</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:tc><w:p><w:r><w:t>c</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>d</w:t></w:r></w:p></w:tc></w:tr></w:tbl>
+<w:sectPr/>
+</w:body>
+</w:document>`
+
+func writeDocx(t *testing.T, path string) {
+	t.Helper()
+	fp, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(fp)
+	w, err := zw.Create("[Content_Types].xml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>`))
+	w, err = zw.Create("word/document.xml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.Write([]byte(docxXML))
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := fp.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDOCX(t *testing.T) {
+	path := filepath.Join(os.TempDir(), "goffice_test.docx")
+	writeDocx(t, path)
+	defer os.Remove(path)
+
+	doc, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if doc.Kind != KindDOCX || len(doc.Blocks) != 3 {
+		t.Fatalf("kind=%s blocks=%d", doc.Kind, len(doc.Blocks))
+	}
+	b0 := doc.Blocks[0]
+	if b0.Type != "p" || b0.Style != "Heading1" || b0.Orig != 0 || blockText(b0) != "Title" {
+		t.Fatalf("block0: %+v", b0)
+	}
+	b1 := doc.Blocks[1]
+	if b1.Orig != 1 || len(b1.Segs) != 2 || !b1.Segs[0].B || b1.Segs[0].T != "Hello" || b1.Segs[1].T != "World" {
+		t.Fatalf("block1: %+v", b1)
+	}
+	b2 := doc.Blocks[2]
+	if b2.Type != "table" || len(b2.Rows) != 2 || b2.Rows[0][0] != "a" || b2.Rows[1][1] != "d" {
+		t.Fatalf("block2: %+v", b2)
+	}
+
+	out := &Doc{Kind: KindDOCX, Name: doc.Name, Path: path, Blocks: []Block{
+		{Orig: 0, Type: "p", Text: "Title2"},
+		{Orig: 1, Type: "p", Text: "Changed"},
+		{Orig: -1, Type: "p", Text: "Inserted"},
+		{Orig: 2, Type: "table", Rows: [][]string{{"a", "b"}, {"c", "d2"}}},
+	}}
+	if err := Save(out, path); err != nil {
+		t.Fatal(err)
+	}
+	doc2, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(doc2.Blocks) != 4 {
+		t.Fatalf("after save blocks=%d", len(doc2.Blocks))
+	}
+	if got := blockText(doc2.Blocks[0]); got != "Title2" {
+		t.Fatalf("block0 text=%q", got)
+	}
+	if got := blockText(doc2.Blocks[1]); got != "Changed" {
+		t.Fatalf("block1 text=%q", got)
+	}
+	if got := blockText(doc2.Blocks[2]); got != "Inserted" {
+		t.Fatalf("block2 text=%q", got)
+	}
+	if doc2.Blocks[3].Type != "table" || doc2.Blocks[3].Rows[1][1] != "d2" {
+		t.Fatalf("block3: %+v", doc2.Blocks[3])
+	}
+	if doc2.Blocks[0].Style != "Heading1" {
+		t.Fatalf("style lost: %+v", doc2.Blocks[0])
+	}
+}
+
+func TestCSV(t *testing.T) {
+	path := filepath.Join(os.TempDir(), "goffice_test.csv")
+	if err := os.WriteFile(path, []byte("a,b,c\n1,2,3\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(path)
+	doc, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if doc.Kind != KindCSV || len(doc.Sheets) != 1 || doc.Sheets[0].Cells[1][2].V != "3" {
+		t.Fatalf("csv doc: %+v", doc)
+	}
+	out := filepath.Join(os.TempDir(), "goffice_test_out.csv")
+	defer os.Remove(out)
+	doc.Sheets[0].Cells[0][0].V = "z"
+	if err := Save(doc, out); err != nil {
+		t.Fatal(err)
+	}
+	doc2, err := Load(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if doc2.Sheets[0].Cells[0][0].V != "z" {
+		t.Fatalf("csv roundtrip: %q", doc2.Sheets[0].Cells[0][0].V)
+	}
+}

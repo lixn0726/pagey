@@ -1,0 +1,13 @@
+{
+  "name": "goffice-web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "jspreadsheet-ce": "^4.13.4",
+    "jsuites": "^5.0.0"
+  },
+  "devDependencies": {
+    "typescript": "^5.6.0"
+  }
+}

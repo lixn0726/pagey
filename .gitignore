@@ -1,0 +1,10 @@
+# build outputs
+/GOffice.app/
+/goffice
+
+# frontend
+/web/node_modules/
+/web/dist/
+
+# test fixtures
+testdata/
