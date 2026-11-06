@@ -168,6 +168,135 @@ func TestDOCX(t *testing.T) {
 	}
 }
 
+func TestXLSXSaveFormulaAndStyle(t *testing.T) {
+	path := filepath.Join(os.TempDir(), "goffice_test_save.xlsx")
+	f := excelize.NewFile()
+	sid, err := f.NewStyle(&excelize.Style{
+		Font:   &excelize.Font{Bold: true, Family: "Courier", Size: 12},
+		NumFmt: 4, // unmanaged field — must survive the style patch
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.SetCellValue("Sheet1", "A1", "hello"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.SetCellStyle("Sheet1", "A1", "A1", sid); err != nil {
+		t.Fatal(err)
+	}
+	f.SetCellValue("Sheet1", "B1", "plain")
+	f.SetCellValue("Sheet1", "C2", 3)
+	f.SetCellValue("Sheet1", "D2", 4)
+	if err := f.SetCellFormula("Sheet1", "E2", "C2*D2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.SaveAs(path); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	defer os.Remove(path)
+
+	doc, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc.Sheets[0].Cells[0][1].V = "changed"                             // B1
+	doc.Sheets[0].Cells[0][3].V = "styled"                              // D1
+	doc.Sheets[0].Cells[0][3].S = &CellStyle{Bold: true, Bg: "#ff0000"} // D1 new style
+	if err := Save(doc, path); err != nil {
+		t.Fatal(err)
+	}
+
+	g, err := excelize.OpenFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Close()
+
+	if fm, _ := g.GetCellFormula("Sheet1", "E2"); fm != "C2*D2" {
+		t.Fatalf("formula lost: %q", fm)
+	}
+	if v, _ := g.GetCellValue("Sheet1", "B1"); v != "changed" {
+		t.Fatalf("B1=%q", v)
+	}
+	if v, _ := g.GetCellValue("Sheet1", "D1"); v != "styled" {
+		t.Fatalf("D1=%q", v)
+	}
+	// new style applied on previously unstyled D1
+	idx, err := g.GetCellStyle("Sheet1", "D1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := g.GetStyle(idx)
+	if err != nil || st == nil {
+		t.Fatalf("D1 style: %v", err)
+	}
+	if st.Font == nil || !st.Font.Bold {
+		t.Fatalf("D1 font: %+v", st.Font)
+	}
+	if st.Fill.Type != "pattern" || len(st.Fill.Color) == 0 || hex6(st.Fill.Color[0]) != "ff0000" {
+		t.Fatalf("D1 fill: %+v", st.Fill)
+	}
+	// A1's style was patched from payload s — unmanaged fields preserved
+	idx, err = g.GetCellStyle("Sheet1", "A1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err = g.GetStyle(idx)
+	if err != nil || st == nil {
+		t.Fatalf("A1 style: %v", err)
+	}
+	if st.Font == nil || !st.Font.Bold || st.Font.Family != "Courier" {
+		t.Fatalf("A1 font: %+v", st.Font)
+	}
+	if st.NumFmt != 4 {
+		t.Fatalf("A1 numFmt=%d", st.NumFmt)
+	}
+}
+
+func TestXLSXSheetRename(t *testing.T) {
+	path := filepath.Join(os.TempDir(), "goffice_test_rename.xlsx")
+	f := excelize.NewFile()
+	f.SetCellValue("Sheet1", "A1", "v")
+	if _, err := f.NewSheet("Second"); err != nil {
+		t.Fatal(err)
+	}
+	f.SetCellValue("Second", "A1", "w")
+	if err := f.SaveAs(path); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	defer os.Remove(path)
+
+	doc, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(doc.Sheets) != 2 {
+		t.Fatalf("sheets=%d", len(doc.Sheets))
+	}
+	doc.Sheets[0].NewName = "Renamed"
+	if err := Save(doc, path); err != nil {
+		t.Fatal(err)
+	}
+
+	g, err := excelize.OpenFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Close()
+	names := g.GetSheetList()
+	if len(names) != 2 || names[0] != "Renamed" || names[1] != "Second" {
+		t.Fatalf("sheets=%v", names)
+	}
+	if v, _ := g.GetCellValue("Renamed", "A1"); v != "v" {
+		t.Fatalf("Renamed!A1=%q", v)
+	}
+	if v, _ := g.GetCellValue("Second", "A1"); v != "w" {
+		t.Fatalf("Second!A1=%q", v)
+	}
+}
+
 func TestCSV(t *testing.T) {
 	path := filepath.Join(os.TempDir(), "goffice_test.csv")
 	if err := os.WriteFile(path, []byte("a,b,c\n1,2,3\n"), 0o644); err != nil {

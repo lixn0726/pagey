@@ -6,16 +6,43 @@
 <title>GOffice</title>
 <link rel="stylesheet" href="bundle.css">
 </head>
-<body>
+<body data-kind="none">
 <header id="toolbar">
-  <button id="btn-open" title="Cmd+O">打开</button>
-  <button id="btn-save" title="Cmd+S">保存</button>
-  <button id="btn-saveas" title="Cmd+Shift+S">另存为</button>
+  <div class="tgroup">
+    <button id="btn-open" title="Cmd+O">打开</button>
+    <button id="btn-save" class="primary" title="Cmd+S">保存</button>
+    <button id="btn-saveas" title="Cmd+Shift+S">另存为</button>
+    <button id="btn-new" title="新建空白表格">新建</button>
+  </div>
+  <span class="tsep"></span>
+  <div class="tgroup" id="fmt">
+    <button class="fbtn" id="fmt-b" title="加粗 Cmd+B"><b>B</b></button>
+    <button class="fbtn" id="fmt-i" title="斜体 Cmd+I"><i>I</i></button>
+    <button class="fbtn" id="fmt-u" title="下划线 Cmd+U"><u>U</u></button>
+    <span class="fsep"></span>
+    <label class="cbtn" title="字体颜色">
+      <span class="cglyph">A</span><i class="cbar" id="fmt-color-bar"></i>
+      <input type="color" id="fmt-color" value="#000000">
+    </label>
+    <label class="cbtn" title="填充颜色">
+      <span class="cglyph">底</span><i class="cbar" id="fmt-bg-bar"></i>
+      <input type="color" id="fmt-bg" value="#ffffff">
+    </label>
+    <span class="fsep"></span>
+    <button class="fbtn" id="fmt-al" title="左对齐">左</button>
+    <button class="fbtn" id="fmt-ac" title="居中">中</button>
+    <button class="fbtn" id="fmt-ar" title="右对齐">右</button>
+  </div>
   <span id="docname"><i id="dirty-dot"></i><span id="name-text"></span></span>
 </header>
-<nav id="tabs"></nav>
+<div id="bar">
+  <input id="namebox" spellcheck="false" autocomplete="off">
+  <span id="fx-label">fx</span>
+  <input id="fx-input" spellcheck="false" autocomplete="off">
+</div>
 <div id="main"></div>
-<footer id="status"></footer>
+<nav id="tabs"></nav>
+<footer id="status"><span id="status-msg"></span><span id="status-right"></span></footer>
 <script type="module" src="bundle.js"></script>
 </body>
 </html>

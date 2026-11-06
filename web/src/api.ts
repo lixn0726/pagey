@@ -24,7 +24,8 @@ export interface Merge {
 }
 
 export interface Sheet {
-  name: string;
+  name: string; // name at load time; "" = added in UI
+  newName?: string; // rename target on save; also display name for added sheets
   cells: Cell[][];
   merges?: Merge[];
   colWidths?: number[];
@@ -104,3 +105,5 @@ export const saveTo = (path: string, doc: Doc) =>
 export const getClipboard = () => req<{ text: string }>("/api/clipboard");
 
 export const setClipboard = (text: string) => post<Record<string, never>>("/api/clipboard", { text });
+
+export const quit = () => post<Record<string, never>>("/api/quit");

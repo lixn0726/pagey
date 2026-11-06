@@ -2,6 +2,7 @@ package office
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -251,59 +252,200 @@ func fileExists(p string) bool {
 	return err == nil
 }
 
-func openWorkbook(doc *Doc, savePath string) (*excelize.File, error) {
+// openWorkbook resolves the source workbook for save. isNew is true when no
+// source exists at all (savePath missing, doc.Path missing/empty, nothing
+// imported) and a fresh workbook was created.
+func openWorkbook(doc *Doc, savePath string) (f *excelize.File, isNew bool, err error) {
 	for _, p := range []string{savePath, doc.Path} {
 		if fileExists(p) {
-			return excelize.OpenFile(p)
+			f, err = excelize.OpenFile(p)
+			return f, false, err
 		}
 	}
 	imported.Lock()
 	b, ok := imported.m[doc.Name]
 	imported.Unlock()
 	if ok {
-		return excelize.OpenReader(bytes.NewReader(b))
+		f, err = excelize.OpenReader(bytes.NewReader(b))
+		return f, false, err
 	}
-	return nil, fmt.Errorf("找不到原始文件，无法保存")
+	return excelize.NewFile(), true, nil
+}
+
+// workName is the name a payload sheet should be written under:
+// NewName if set, else Name, else "Sheet".
+func workName(sh Sheet) string {
+	if sh.NewName != "" {
+		return sh.NewName
+	}
+	if sh.Name != "" {
+		return sh.Name
+	}
+	return "Sheet"
+}
+
+func sheetExists(f *excelize.File, name string) bool {
+	for _, n := range f.GetSheetList() {
+		if n == name {
+			return true
+		}
+	}
+	return false
+}
+
+// resolveSheet maps a payload sheet to a workbook sheet, renaming or
+// creating as needed, and returns the name to write under.
+func resolveSheet(f *excelize.File, sh Sheet) (string, error) {
+	if sh.Name != "" && sheetExists(f, sh.Name) {
+		if sh.NewName != "" && sh.NewName != sh.Name {
+			if err := f.SetSheetName(sh.Name, sh.NewName); err != nil {
+				return "", err
+			}
+			return sh.NewName, nil
+		}
+		return sh.Name, nil
+	}
+	name := workName(sh)
+	if sheetExists(f, name) {
+		return name, nil
+	}
+	if _, err := f.NewSheet(name); err != nil {
+		return "", err
+	}
+	return name, nil
+}
+
+// keepFormula reports whether the existing cell holds a formula whose
+// display value equals v — the write is then skipped, keeping the
+// formula plus its cached value.
+func keepFormula(f *excelize.File, sheet, cell, v string) bool {
+	formula, err := f.GetCellFormula(sheet, cell)
+	if err != nil || formula == "" {
+		return false
+	}
+	dv, err := f.GetCellValue(sheet, cell)
+	return err == nil && dv == v
+}
+
+func setCellValue(f *excelize.File, sheet, cell, v string) {
+	if numRe.MatchString(v) {
+		if fv, err := strconv.ParseFloat(v, 64); err == nil {
+			_ = f.SetCellValue(sheet, cell, fv)
+			return
+		}
+	}
+	_ = f.SetCellValue(sheet, cell, v)
+}
+
+// rgb6 converts "#rrggbb" to excelize's "RRGGBB" style color form
+// (excelize adds the FF alpha itself when serializing); "" if invalid.
+func rgb6(s string) string {
+	s = strings.TrimPrefix(s, "#")
+	if len(s) == 8 { // tolerate ARGB input by dropping alpha
+		s = s[2:]
+	}
+	if len(s) != 6 {
+		return ""
+	}
+	return strings.ToUpper(s)
+}
+
+// patchCellStyle applies the managed CellStyle fields onto the cell's
+// existing excelize style, preserving everything else (NumFmt, Border,
+// Protection, font family…). dedup avoids duplicate NewStyle calls.
+func patchCellStyle(f *excelize.File, sheet, cell string, cs *CellStyle, dedup map[string]int) error {
+	idx, err := f.GetCellStyle(sheet, cell)
+	if err != nil {
+		idx = 0
+	}
+	var st excelize.Style
+	if cur, err := f.GetStyle(idx); err == nil && cur != nil {
+		st = *cur
+	}
+
+	font := excelize.Font{}
+	if st.Font != nil {
+		font = *st.Font
+	}
+	font.Bold = cs.Bold
+	font.Italic = cs.Italic
+	font.Size = cs.Size
+	if cs.Underline {
+		font.Underline = "single"
+	} else {
+		font.Underline = ""
+	}
+	font.Color = rgb6(cs.Color)
+	st.Font = &font
+
+	if bg := rgb6(cs.Bg); bg != "" {
+		st.Fill = excelize.Fill{Type: "pattern", Pattern: 1, Color: []string{bg}}
+	} else {
+		st.Fill = excelize.Fill{}
+	}
+
+	align := excelize.Alignment{}
+	if st.Alignment != nil {
+		align = *st.Alignment
+	}
+	align.Horizontal = cs.Align
+	align.WrapText = cs.Wrap
+	st.Alignment = &align
+
+	key, _ := json.Marshal(&st)
+	id, ok := dedup[string(key)]
+	if !ok {
+		if id, err = f.NewStyle(&st); err != nil {
+			return err
+		}
+		dedup[string(key)] = id
+	}
+	return f.SetCellStyle(sheet, cell, cell, id)
 }
 
 func saveXLSX(doc *Doc, savePath string) error {
-	f, err := openWorkbook(doc, savePath)
+	f, isNew, err := openWorkbook(doc, savePath)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
 
-	existing := map[string]bool{}
-	for _, n := range f.GetSheetList() {
-		existing[n] = true
-	}
-	payload := map[string]bool{}
-	for _, sh := range doc.Sheets {
-		payload[sh.Name] = true
-		if !existing[sh.Name] {
-			if _, err := f.NewSheet(sh.Name); err != nil {
-				return err
-			}
+	if isNew && len(doc.Sheets) > 0 {
+		if err := f.SetSheetName(f.GetSheetList()[0], workName(doc.Sheets[0])); err != nil {
+			return err
 		}
+	}
+
+	keep := map[string]bool{} // resolved sheet names to retain
+	styleIDs := map[string]int{}
+	for _, sh := range doc.Sheets {
+		name, err := resolveSheet(f, sh)
+		if err != nil {
+			return err
+		}
+		keep[name] = true
 		for r, row := range sh.Cells {
 			for c, cell := range row {
 				cellName, err := excelize.CoordinatesToCellName(c+1, r+1)
 				if err != nil {
 					return err
 				}
-				v := cell.V
-				if numRe.MatchString(v) {
-					if fv, err := strconv.ParseFloat(v, 64); err == nil {
-						_ = f.SetCellValue(sh.Name, cellName, fv)
-						continue
+				if !keepFormula(f, name, cellName, cell.V) {
+					setCellValue(f, name, cellName, cell.V)
+				}
+				if cell.S != nil {
+					if err := patchCellStyle(f, name, cellName, cell.S, styleIDs); err != nil {
+						return err
 					}
 				}
-				_ = f.SetCellValue(sh.Name, cellName, v)
 			}
 		}
 	}
+	if len(keep) == 0 { // nothing in payload — leave sheets alone (also keeps a fresh file valid)
+		return f.SaveAs(savePath)
+	}
 	for _, n := range f.GetSheetList() {
-		if !payload[n] {
+		if !keep[n] {
 			_ = f.DeleteSheet(n)
 		}
 	}

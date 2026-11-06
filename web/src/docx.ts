@@ -59,18 +59,34 @@ function renderBlock(b: Block): HTMLElement {
 
 const trimEnd = (s: string): string => s.replace(/\n+$/, "");
 
+export interface DocxHooks {
+  onMutate(): void;
+  // live non-whitespace char count of the document
+  onWords(n: number): void;
+}
+
 export function mountDocx(
   container: HTMLElement,
   blocks: Block[],
-  onMutate: () => void
+  hooks: DocxHooks
 ): DocxHandle {
+  const wrap = document.createElement("div");
+  wrap.className = "docx-scroll";
   const el = document.createElement("div");
   el.className = "docx";
   el.contentEditable = "true";
   el.spellcheck = false;
   for (const b of blocks) el.appendChild(renderBlock(b));
-  el.addEventListener("input", onMutate);
-  container.appendChild(el);
+  wrap.appendChild(el);
+  container.appendChild(wrap);
+
+  const words = () => hooks.onWords(el.innerText.replace(/\s/g, "").length);
+  const onInput = () => {
+    words();
+    hooks.onMutate();
+  };
+  el.addEventListener("input", onInput);
+  words();
 
   function collect(): Block[] {
     const out: Block[] = [];
@@ -96,8 +112,8 @@ export function mountDocx(
   return {
     collect,
     destroy() {
-      el.removeEventListener("input", onMutate);
-      el.remove();
+      el.removeEventListener("input", onInput);
+      wrap.remove();
     },
   };
 }

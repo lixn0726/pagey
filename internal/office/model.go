@@ -17,8 +17,9 @@ type Doc struct {
 }
 
 type Sheet struct {
-	Name      string   `json:"name"`
-	Cells     [][]Cell `json:"cells"` // dense grid [row][col], trimmed to used range, min 1x1
+	Name      string   `json:"name"`              // name at load time; "" = sheet added in UI
+	NewName   string   `json:"newName,omitempty"` // rename target on save
+	Cells     [][]Cell `json:"cells"`             // dense grid [row][col], trimmed to used range, min 1x1
 	Merges    []Merge  `json:"merges,omitempty"`
 	ColWidths []int    `json:"colWidths,omitempty"` // px per column
 	FreezeRow int      `json:"freezeRow,omitempty"` // number of frozen top rows

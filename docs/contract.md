@@ -31,7 +31,8 @@ type Doc struct {
 }
 
 type Sheet struct {
-	Name      string   `json:"name"`
+	Name      string   `json:"name"`              // name at load time; "" = sheet added in UI
+	NewName   string   `json:"newName,omitempty"` // rename target on save
 	Cells     [][]Cell `json:"cells"`     // dense grid [row][col], trimmed to used range, min 1x1
 	Merges    []Merge  `json:"merges,omitempty"`
 	ColWidths []int    `json:"colWidths,omitempty"` // px per column
@@ -100,10 +101,17 @@ func LoadBytes(name string, data []byte) (*Doc, error)
 func Save(doc *Doc, savePath string) error
 ```
 
-For xlsx save the frontend sends, inside `Doc.Sheets`: `Name` = sheet name, and a `[][]Cell`-free dense `[][]string` grid — represent it as `Cells` with only `.V` set. Simplest: `Sheet.Cells [][]Cell` reused both ways; backend only reads `.V` on save.
+For xlsx save the frontend sends `Sheet{Name, NewName, Cells}` where `Name` = the name the sheet had when loaded ("" for sheets added in the UI), `NewName` = current display name if renamed ("" = unchanged), `Cells` = dense `[row][col]` of `{v, s?}`.
 
 - Loading xlsx: iterate `GetRows`/`GetCols` per sheet; value via `GetCellValue` (formatted); style via `GetCellStyle`→`GetStyle` map to CellStyle subset (skip when style is default/empty); merges via `GetMergeCells`; col widths via `GetCols` (chars→px ≈ `w*7+5`); freeze via `GetPanes`.
-- Saving xlsx: `excelize.OpenFile`, ensure sheets exist (`NewSheet`), for each cell `SetCellValue` (parse float when the string is a plain number; write "" via `SetCellValue(cell,"")` — preserves existing style). Keep original sheet order; sheets absent from payload are deleted (`DeleteSheet`), unknown names create new sheets. Then `SaveAs(savePath)`/`Save`.
+- Saving xlsx, sheet resolution per payload Sheet:
+  1. `s.Name != ""` and sheet exists → if `s.NewName != "" && != s.Name` call `SetSheetName` then work under NewName.
+  2. else (`s.Name == ""` or not found) → `NewSheet(prefer NewName, else Name)`.
+- Cell writes: `SetCellValue` — parse float when the string matches `^-?\d+(\.\d+)?([eE][+-]?\d+)?$`, else string; "" clears value. **Formula preservation**: before writing a cell, if the existing cell has a formula (`GetCellFormula != ""`) AND payload `v` equals the existing cell's `GetCellValue` display string → skip the write (keeps formula + cache). If `v` differs (user edited) → write (drops formula, intended).
+- **Style persistence**: when payload cell `s != nil`, patch the cell's existing excelize style: `GetCellStyle`→`GetStyle`→overwrite ONLY managed fields (Font.Bold/Italic/Underline/Size/Color, Fill.Type="pattern"+Pattern=1+Color=[bg] or cleared when bg absent, Alignment.Horizontal, Alignment.WrapText), keep everything else (NumFmt, Border, Protection, font family…). Absent fields in `s` = cleared. New cells (no prior style) → `NewStyle` from `s`. Dedup `NewStyle` via a serialized-style→id map. `s == nil` → don't touch style at all.
+- Original sheets absent from payload → `DeleteSheet`.
+- **New-file save**: no source file exists (doc.Path=="" and nothing imported and savePath doesn't exist) → `excelize.NewFile()`, rename "Sheet1" to first payload sheet's name, then proceed. (Enables 新建按钮 → save-as.)
+- Then `SaveAs(savePath)`/`Save`.
 - docx load: unzip `word/document.xml`, etree-parse `w:body` children in order → Blocks. `w:p`: pStyle from `w:pPr/w:pStyle/@w:val`, List if `w:numPr` present, Segs from `w:r` runs (`w:rPr` b/i/u + `w:t` text, `w:br` → "\n", `w:tab` → "\t"). `w:tbl`: `w:tr`→`w:tc`→concat paragraph texts per cell.
 - docx save: same zip out; for each top-level `w:p`/`w:tbl` matched by `Orig` index to payload blocks: keep `w:pPr`, drop all `w:r`, append one `w:r` with cloned first-run's `w:rPr` and single `w:t` (xml:space="preserve" when needed). Blocks with `Orig:-1` → insert new minimal `<w:p><w:r><w:t>` (copy `w:pPr` from nearest previous block if heading? — no, keep minimal; apply nothing). Original blocks missing from payload → remove element. Tables: update each `w:tc` first paragraph text the same way. `w:sectPr` always stays last in body.
 
