@@ -4,11 +4,15 @@ export interface CellStyle {
   b?: boolean;
   i?: boolean;
   u?: boolean;
+  st?: boolean;
   sz?: number;
   c?: string;
   bg?: string;
   al?: string;
+  va?: string;
   w?: boolean;
+  bd?: string;
+  nf?: string;
 }
 
 export interface Cell {
@@ -31,6 +35,7 @@ export interface Sheet {
   colWidths?: number[];
   freezeRow?: number;
   freezeCol?: number;
+  clearFreeze?: boolean;
 }
 
 export interface Seg {
@@ -38,25 +43,82 @@ export interface Seg {
   b?: boolean;
   i?: boolean;
   u?: boolean;
+  s?: boolean;
+  sz?: number;
+  c?: string;
+  bg?: string;
 }
 
 export interface Block {
   orig: number;
   type: string;
   style?: string;
+  align?: string;
+  level?: number;
   list?: boolean;
+  listType?: "bullet" | "ordered";
+  lh?: number;
+  hr?: boolean;
   text?: string;
   segs?: Seg[];
   rows?: string[][];
 }
 
+export type TextLang = "yaml" | "xml" | "json" | "jsonl" | "sql" | "txt";
+
 export interface Doc {
-  kind: string; // "xlsx" | "docx" | "csv"
+  kind: string; // "xlsx" | "docx" | "csv" | "md" | "text"
   name: string;
   path: string;
   sheets?: Sheet[];
   blocks?: Block[];
+  markdown?: string;
+  text?: string;
+  lang?: TextLang;
+  eol?: "lf" | "crlf";
+  bom?: boolean;
 }
+
+export type ThemeMode = "system" | "light" | "dark";
+export type ToolbarPos = "top" | "bottom" | "left" | "right";
+export type UiStyle = "macos" | "ascii";
+
+export interface RecentItem {
+  path: string;
+  name: string;
+  kind: string;
+  openedAt: number;
+}
+
+export interface Prefs {
+  theme: ThemeMode;
+  zoom: number;
+  recent: RecentItem[];
+  toolbarPos?: ToolbarPos;
+  mdBg?: string;
+  mdWidth?: number;
+  uiStyle?: UiStyle;
+  uiFont?: string;
+  monoFont?: string;
+  bgOpacity?: number;
+  bgImage?: string;
+  bgImageOpacity?: number;
+}
+
+export interface SaveResult {
+  name?: string;
+  path?: string;
+  imageRewrites?: Record<string, string>;
+}
+
+export interface MdImageRef {
+  src: string;
+  alt: string;
+}
+
+export type MdPasteResult =
+  | { kind: "image"; images?: MdImageRef[]; src?: string; alt?: string }
+  | { kind: "text"; text: string };
 
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
   const r = await fetch(path, init);
@@ -90,7 +152,9 @@ export const dialogPick = () =>
 
 // launch a NEW app instance/window (multi-window = multi-process).
 // Headless servers answer {url}; we open it as a new browser window here.
-export type SpawnArgs = { path: string; import?: boolean } | { blank: true };
+export type SpawnArgs =
+  | { path: string; import?: boolean }
+  | { blank: true; kind?: "xlsx" | "docx" | "md" };
 export const spawn = async (args: SpawnArgs): Promise<void> => {
   const r = await post<Record<string, never> | { url: string }>("/api/spawn", args);
   if ("url" in r) window.open(r.url, "_blank");
@@ -117,13 +181,77 @@ export const saveAs = (name: string) =>
     `/api/dialog-save-as?name=${encodeURIComponent(name)}`
   );
 
-export const save = (doc: Doc) => post<Record<string, never> | { needPath: true }>("/api/save", doc);
+export const save = (doc: Doc) =>
+  post<SaveResult | { needPath: true }>("/api/save", doc);
 
 export const saveTo = (path: string, doc: Doc) =>
-  post<Record<string, never>>("/api/save-to", { path, doc });
+  post<SaveResult>("/api/save-to", { path, doc });
 
 export const getClipboard = () => req<{ text: string }>("/api/clipboard");
 
 export const setClipboard = (text: string) => post<Record<string, never>>("/api/clipboard", { text });
 
+export const mdPaste = (docPath: string) =>
+  post<MdPasteResult>("/api/md-paste", { doc: docPath });
+
+export const mdUploadImage = (docPath: string, name: string, data: ArrayBuffer) =>
+  req<MdImageRef>(
+    `/api/md-image?doc=${encodeURIComponent(docPath)}&name=${encodeURIComponent(name)}`,
+    { method: "POST", body: data }
+  );
+
+export const mdPickImages = (docPath: string) =>
+  post<{ images?: MdImageRef[]; cancelled?: true }>("/api/md-image-pick", { doc: docPath });
+
+export function mdImagePreviewUrl(rawSrc: string, docPath: string): string {
+  if (!rawSrc) return "";
+  if (/^(?:https?:|data:image\/)/i.test(rawSrc)) return rawSrc;
+  return `/api/md-image?src=${encodeURIComponent(rawSrc)}&doc=${encodeURIComponent(docPath)}`;
+}
+
 export const quit = () => post<Record<string, never>>("/api/quit");
+
+export const getPrefs = () => req<Prefs>("/api/prefs");
+
+export const setPrefs = (patch: {
+  theme?: ThemeMode;
+  zoom?: number;
+  toolbarPos?: ToolbarPos;
+  mdBg?: string;
+  mdWidth?: number;
+  uiStyle?: UiStyle;
+  uiFont?: string;
+  monoFont?: string;
+  bgOpacity?: number;
+  bgImageOpacity?: number;
+}) => post<Prefs>("/api/prefs", patch);
+
+export const listFonts = () => req<{ fonts: string[] }>("/api/fonts");
+
+export const pickBgImage = () =>
+  post<{ prefs?: Prefs; cancelled?: true }>("/api/bg-image-pick");
+
+export const uploadBgImage = (name: string, data: ArrayBuffer) =>
+  req<Prefs>(`/api/bg-image?name=${encodeURIComponent(name)}`, {
+    method: "POST",
+    body: data,
+  });
+
+export const clearBgImage = () => req<Prefs>("/api/bg-image", { method: "DELETE" });
+
+export const bgImageUrl = (version: string): string =>
+  `/api/bg-image?v=${encodeURIComponent(version)}`;
+
+export const removeRecent = (args: { path?: string; all?: boolean }) =>
+  post<Prefs>("/api/recent/remove", args);
+
+export const rename = (path: string, newName: string) =>
+  post<{ path: string; name: string }>("/api/rename", { path, newName });
+
+export const reveal = (path: string) =>
+  post<Record<string, never>>("/api/reveal", { path });
+
+export const setTitle = (title: string) =>
+  post<Record<string, never>>("/api/title", { title });
+
+export const pendingOpens = () => req<{ paths: string[] }>("/api/pending-opens");

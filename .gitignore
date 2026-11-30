@@ -1,6 +1,9 @@
 # build outputs
+/Pagey.app/
 /GOffice.app/
+/pagey
 /goffice
+/*.dmg
 
 # frontend
 /web/node_modules/

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -16,12 +17,81 @@ import (
 
 var numRe = regexp.MustCompile(`^-?\d+(\.\d+)?([eE][+-]?\d+)?$`)
 
+var fmtCleanReplacer = strings.NewReplacer("¥", "", "￥", "", "$", "", "€", "", ",", "", " ", "", "\t", "")
+
+var builtinNumFmtByID = map[int]string{
+	1:  "0",
+	2:  "0.00",
+	3:  "#,##0",
+	4:  "#,##0.00",
+	9:  "0%",
+	10: "0.00%",
+	14: "yyyy-mm-dd",
+}
+
+var builtinNumFmtToID = map[string]int{
+	"0":          1,
+	"0.00":       2,
+	"#,##0":      3,
+	"#,##0.00":   4,
+	"0%":         9,
+	"0.00%":      10,
+	"yyyy-mm-dd": 14,
+}
+
+const maxImportedBytes = 8
+
 // Bytes of files opened via drag-drop import (Path == ""), keyed by file
 // base name, so Save can still rewrite the original workbook/package.
 var imported = struct {
 	sync.Mutex
-	m map[string][]byte
+	m     map[string][]byte
+	order []string
 }{m: make(map[string][]byte)}
+
+func recordImported(name string, data []byte) {
+	rawCopy := bytes.Clone(data)
+	imported.Lock()
+	defer imported.Unlock()
+	if _, exists := imported.m[name]; !exists {
+		for len(imported.m) >= maxImportedBytes && len(imported.order) > 0 {
+			oldest := imported.order[0]
+			imported.order = imported.order[1:]
+			delete(imported.m, oldest)
+		}
+		imported.order = append(imported.order, name)
+	} else {
+		for i, n := range imported.order {
+			if n == name {
+				imported.order = append(imported.order[:i], imported.order[i+1:]...)
+				break
+			}
+		}
+		imported.order = append(imported.order, name)
+	}
+	imported.m[name] = rawCopy
+}
+
+func lookupImported(name string) ([]byte, bool) {
+	imported.Lock()
+	b, ok := imported.m[name]
+	imported.Unlock()
+	return b, ok
+}
+
+func deleteImported(name string) {
+	imported.Lock()
+	if _, ok := imported.m[name]; ok {
+		delete(imported.m, name)
+		for i, n := range imported.order {
+			if n == name {
+				imported.order = append(imported.order[:i], imported.order[i+1:]...)
+				break
+			}
+		}
+	}
+	imported.Unlock()
+}
 
 func extOf(name string) string { return strings.ToLower(filepath.Ext(name)) }
 
@@ -34,10 +104,11 @@ func extErr(name string) error {
 	}
 }
 
-// Load reads a file by path. kind is inferred from extension (.xlsx .docx .csv). Errors for .xls/.doc/other.
+// Load reads a file by path. kind is inferred from extension (.xlsx .docx .csv .md .markdown .yaml .yml .json .xml .sql .txt). Errors for .xls/.doc/other.
 func Load(path string) (*Doc, error) {
 	name := filepath.Base(path)
-	switch extOf(path) {
+	ext := extOf(path)
+	switch ext {
 	case ".xlsx":
 		f, err := excelize.OpenFile(path)
 		if err != nil {
@@ -53,7 +124,12 @@ func Load(path string) (*Doc, error) {
 		return loadCSV(fp, name, path)
 	case ".docx":
 		return loadDOCXFile(path, name)
+	case ".md", ".markdown":
+		return loadMD(path, name)
 	default:
+		if _, ok := TextLangForExt(ext); ok {
+			return loadText(path, name)
+		}
 		return nil, extErr(path)
 	}
 }
@@ -62,7 +138,8 @@ func Load(path string) (*Doc, error) {
 func LoadBytes(name string, data []byte) (*Doc, error) {
 	var doc *Doc
 	var err error
-	switch extOf(name) {
+	ext := extOf(name)
+	switch ext {
 	case ".xlsx":
 		var f *excelize.File
 		if f, err = excelize.OpenReader(bytes.NewReader(data)); err == nil {
@@ -72,15 +149,21 @@ func LoadBytes(name string, data []byte) (*Doc, error) {
 		doc, err = loadCSV(bytes.NewReader(data), name, "")
 	case ".docx":
 		doc, err = loadDOCX(bytes.NewReader(data), int64(len(data)), name, "")
+	case ".md", ".markdown":
+		doc, err = loadMDBytes(name, data, "")
 	default:
-		return nil, extErr(name)
+		if _, ok := TextLangForExt(ext); ok {
+			doc, err = loadTextBytes(name, data, "")
+		} else {
+			return nil, extErr(name)
+		}
 	}
 	if err != nil {
 		return nil, err
 	}
-	imported.Lock()
-	imported.m[name] = data
-	imported.Unlock()
+	if doc.Kind == KindXLSX || doc.Kind == KindDOCX {
+		recordImported(doc.Name, data)
+	}
 	return doc, nil
 }
 
@@ -89,23 +172,33 @@ func Save(doc *Doc, savePath string) error {
 	if savePath == "" {
 		savePath = doc.Path
 	}
+	var err error
 	switch doc.Kind {
 	case KindXLSX:
-		return saveXLSX(doc, savePath)
+		err = saveXLSX(doc, savePath)
 	case KindCSV:
 		return saveCSVFile(doc, savePath)
 	case KindDOCX:
-		return saveDOCX(doc, savePath)
+		err = saveDOCX(doc, savePath)
+	case KindMD:
+		return saveMD(doc, savePath)
+	case KindText:
+		return saveText(doc, savePath)
 	default:
 		return fmt.Errorf("不支持的文档类型: %s", doc.Kind)
 	}
+	if err == nil && doc.Path == "" {
+		deleteImported(doc.Name)
+	}
+	return err
 }
 
 func loadXLSX(f *excelize.File, name, path string) (*Doc, error) {
 	defer f.Close()
 	doc := &Doc{Kind: KindXLSX, Name: name, Path: path}
+	styleCache := map[int]*CellStyle{}
 	for _, sname := range f.GetSheetList() {
-		sh, err := loadSheet(f, sname)
+		sh, err := loadSheet(f, sname, styleCache)
 		if err != nil {
 			return nil, err
 		}
@@ -114,14 +207,14 @@ func loadXLSX(f *excelize.File, name, path string) (*Doc, error) {
 	return doc, nil
 }
 
-func loadSheet(f *excelize.File, sname string) (*Sheet, error) {
+func loadSheet(f *excelize.File, sname string, styleCache map[int]*CellStyle) (*Sheet, error) {
 	rows, err := f.GetRows(sname)
 	if err != nil {
 		return nil, err
 	}
 	sh := &Sheet{Name: sname}
 
-	merges, err := f.GetMergeCells(sname)
+	merges, err := f.GetMergeCells(sname, true)
 	if err != nil {
 		return nil, err
 	}
@@ -151,14 +244,26 @@ func loadSheet(f *excelize.File, sname string) (*Sheet, error) {
 		nc = 1
 	}
 
+	colNames := make([]string, nc)
+	for c := 0; c < nc; c++ {
+		colNames[c], _ = excelize.ColumnNumberToName(c + 1)
+	}
+
+	flat := make([]Cell, nr*nc)
 	sh.Cells = make([][]Cell, nr)
-	styleCache := map[int]*CellStyle{}
 	for r := 0; r < nr; r++ {
-		row := make([]Cell, nc)
+		row := flat[r*nc : (r+1)*nc]
+		sh.Cells[r] = row
+		rowStr := strconv.Itoa(r + 1)
+		var srcRow []string
+		if r < len(rows) {
+			srcRow = rows[r]
+		}
 		for c := 0; c < nc; c++ {
-			cellName, _ := excelize.CoordinatesToCellName(c+1, r+1)
-			v, _ := f.GetCellValue(sname, cellName)
-			row[c].V = v
+			if c < len(srcRow) {
+				row[c].V = srcRow[c]
+			}
+			cellName := colNames[c] + rowStr
 			if idx, err := f.GetCellStyle(sname, cellName); err == nil && idx != 0 {
 				cs, ok := styleCache[idx]
 				if !ok {
@@ -168,14 +273,31 @@ func loadSheet(f *excelize.File, sname string) (*Sheet, error) {
 				row[c].S = cs
 			}
 		}
-		sh.Cells[r] = row
+	}
+
+	for _, m := range sh.Merges {
+		if m.R < 0 || m.C < 0 || m.R >= nr || m.C >= nc {
+			continue
+		}
+		v := sh.Cells[m.R][m.C].V
+		if v == "" {
+			continue
+		}
+		rEnd := min(m.R+m.RS, nr)
+		cEnd := min(m.C+m.CS, nc)
+		for r := m.R; r < rEnd; r++ {
+			for c := m.C; c < cEnd; c++ {
+				if sh.Cells[r][c].V == "" {
+					sh.Cells[r][c].V = v
+				}
+			}
+		}
 	}
 
 	sh.ColWidths = make([]int, nc)
-	for c := 1; c <= nc; c++ {
-		col, _ := excelize.ColumnNumberToName(c)
-		w, _ := f.GetColWidth(sname, col)
-		sh.ColWidths[c-1] = int(w*7 + 5)
+	for c := 0; c < nc; c++ {
+		w, _ := f.GetColWidth(sname, colNames[c])
+		sh.ColWidths[c] = int(w*7 + 5)
 	}
 
 	if panes, err := f.GetPanes(sname); err == nil && panes.Freeze {
@@ -200,12 +322,23 @@ func convMerge(mc excelize.MergeCell) (Merge, error) {
 	return Merge{R: r1 - 1, C: c1 - 1, RS: r2 - r1 + 1, CS: c2 - c1 + 1}, nil
 }
 
+func isHex(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
 // hex6 normalizes an ARGB/RGB hex string to lowercase rrggbb; "" if invalid.
 func hex6(s string) string {
+	s = strings.TrimPrefix(s, "#")
 	if len(s) == 8 {
 		s = s[2:]
 	}
-	if len(s) != 6 {
+	if len(s) != 6 || !isHex(s) {
 		return ""
 	}
 	return strings.ToLower(s)
@@ -221,6 +354,7 @@ func mapStyle(f *excelize.File, idx int) *CellStyle {
 		cs.Bold = st.Font.Bold
 		cs.Italic = st.Font.Italic
 		cs.Underline = st.Font.Underline != ""
+		cs.Strike = st.Font.Strike
 		cs.Size = st.Font.Size
 		if c := hex6(st.Font.Color); c != "" && c != "000000" {
 			cs.Color = "#" + c
@@ -236,7 +370,55 @@ func mapStyle(f *excelize.File, idx int) *CellStyle {
 		case "left", "center", "right":
 			cs.Align = st.Alignment.Horizontal
 		}
+		switch st.Alignment.Vertical {
+		case "top":
+			cs.VAlign = "top"
+		case "center":
+			cs.VAlign = "middle"
+		case "bottom":
+			cs.VAlign = "bottom"
+		}
 		cs.Wrap = st.Alignment.WrapText
+	}
+	if len(st.Border) > 0 {
+		var hasTop, hasLeft, hasRight bool
+		var bottomStyle int
+		for _, b := range st.Border {
+			if b.Style <= 0 {
+				continue
+			}
+			switch b.Type {
+			case "top":
+				hasTop = true
+			case "bottom":
+				bottomStyle = b.Style
+			case "left":
+				hasLeft = true
+			case "right":
+				hasRight = true
+			}
+		}
+		var bd strings.Builder
+		if hasTop {
+			bd.WriteByte('t')
+		}
+		if bottomStyle == 2 {
+			bd.WriteByte('B')
+		} else if bottomStyle > 0 {
+			bd.WriteByte('b')
+		}
+		if hasLeft {
+			bd.WriteByte('l')
+		}
+		if hasRight {
+			bd.WriteByte('r')
+		}
+		cs.Border = bd.String()
+	}
+	if st.CustomNumFmt != nil && *st.CustomNumFmt != "" && *st.CustomNumFmt != "General" {
+		cs.NumFmt = *st.CustomNumFmt
+	} else if st.NumFmt > 0 {
+		cs.NumFmt = builtinNumFmtByID[st.NumFmt]
 	}
 	if cs == (CellStyle{}) {
 		return nil
@@ -262,10 +444,7 @@ func openWorkbook(doc *Doc, savePath string) (f *excelize.File, isNew bool, err 
 			return f, false, err
 		}
 	}
-	imported.Lock()
-	b, ok := imported.m[doc.Name]
-	imported.Unlock()
-	if ok {
+	if b, ok := lookupImported(doc.Name); ok {
 		f, err = excelize.OpenReader(bytes.NewReader(b))
 		return f, false, err
 	}
@@ -294,47 +473,78 @@ func sheetExists(f *excelize.File, name string) bool {
 }
 
 // resolveSheet maps a payload sheet to a workbook sheet, renaming or
-// creating as needed, and returns the name to write under.
-func resolveSheet(f *excelize.File, sh Sheet) (string, error) {
+// creating as needed, and returns the name to write under and whether it
+// was newly created.
+func resolveSheet(f *excelize.File, sh Sheet) (name string, created bool, err error) {
 	if sh.Name != "" && sheetExists(f, sh.Name) {
 		if sh.NewName != "" && sh.NewName != sh.Name {
 			if err := f.SetSheetName(sh.Name, sh.NewName); err != nil {
-				return "", err
+				return "", false, err
 			}
-			return sh.NewName, nil
+			return sh.NewName, false, nil
 		}
-		return sh.Name, nil
+		return sh.Name, false, nil
 	}
-	name := workName(sh)
+	name = workName(sh)
 	if sheetExists(f, name) {
-		return name, nil
+		return name, false, nil
 	}
 	if _, err := f.NewSheet(name); err != nil {
-		return "", err
+		return "", false, err
 	}
-	return name, nil
+	return name, true, nil
 }
 
 // keepFormula reports whether the existing cell holds a formula whose
-// display value equals v — the write is then skipped, keeping the
-// formula plus its cached value.
+// display value equals v (or v explicitly repeats "=formula") — the write
+// is then skipped, keeping the formula plus its cached value.
 func keepFormula(f *excelize.File, sheet, cell, v string) bool {
 	formula, err := f.GetCellFormula(sheet, cell)
 	if err != nil || formula == "" {
 		return false
 	}
+	if v == "="+formula {
+		return true
+	}
 	dv, err := f.GetCellValue(sheet, cell)
 	return err == nil && dv == v
 }
 
-func setCellValue(f *excelize.File, sheet, cell, v string) {
+func setCellValue(f *excelize.File, sheet, cell, v string, cs *CellStyle) (wroteFormula bool) {
+	if v == "" {
+		// Nil clears the cell cleanly instead of writing "" into sharedStrings.
+		_ = f.SetCellValue(sheet, cell, nil)
+		return false
+	}
+	if strings.HasPrefix(v, "=") && len(v) > 1 {
+		if err := f.SetCellFormula(sheet, cell, v[1:]); err == nil {
+			return true
+		}
+	}
+	if cs != nil && cs.NumFmt != "" && cs.NumFmt != "General" {
+		clean := fmtCleanReplacer.Replace(strings.TrimSpace(v))
+		isPct := strings.HasSuffix(clean, "%")
+		if isPct {
+			clean = strings.TrimSuffix(clean, "%")
+		}
+		if numRe.MatchString(clean) {
+			if fv, err := strconv.ParseFloat(clean, 64); err == nil {
+				if isPct {
+					fv /= 100
+				}
+				_ = f.SetCellValue(sheet, cell, fv)
+				return false
+			}
+		}
+	}
 	if numRe.MatchString(v) {
 		if fv, err := strconv.ParseFloat(v, 64); err == nil {
 			_ = f.SetCellValue(sheet, cell, fv)
-			return
+			return false
 		}
 	}
 	_ = f.SetCellValue(sheet, cell, v)
+	return false
 }
 
 // rgb6 converts "#rrggbb" to excelize's "RRGGBB" style color form
@@ -344,31 +554,25 @@ func rgb6(s string) string {
 	if len(s) == 8 { // tolerate ARGB input by dropping alpha
 		s = s[2:]
 	}
-	if len(s) != 6 {
+	if len(s) != 6 || !isHex(s) {
 		return ""
 	}
 	return strings.ToUpper(s)
 }
 
-// patchCellStyle applies the managed CellStyle fields onto the cell's
-// existing excelize style, preserving everything else (NumFmt, Border,
-// Protection, font family…). dedup avoids duplicate NewStyle calls.
-func patchCellStyle(f *excelize.File, sheet, cell string, cs *CellStyle, dedup map[string]int) error {
-	idx, err := f.GetCellStyle(sheet, cell)
-	if err != nil {
-		idx = 0
-	}
-	var st excelize.Style
-	if cur, err := f.GetStyle(idx); err == nil && cur != nil {
-		st = *cur
-	}
+type stylePatchKey struct {
+	baseIdx int
+	cs      CellStyle
+}
 
+func applyCellStyle(st *excelize.Style, cs *CellStyle) {
 	font := excelize.Font{}
 	if st.Font != nil {
 		font = *st.Font
 	}
 	font.Bold = cs.Bold
 	font.Italic = cs.Italic
+	font.Strike = cs.Strike
 	font.Size = cs.Size
 	if cs.Underline {
 		font.Underline = "single"
@@ -389,18 +593,206 @@ func patchCellStyle(f *excelize.File, sheet, cell string, cs *CellStyle, dedup m
 		align = *st.Alignment
 	}
 	align.Horizontal = cs.Align
+	switch cs.VAlign {
+	case "top":
+		align.Vertical = "top"
+	case "middle":
+		align.Vertical = "center"
+	case "bottom":
+		align.Vertical = "bottom"
+	case "":
+		align.Vertical = ""
+	}
 	align.WrapText = cs.Wrap
 	st.Alignment = &align
 
+	if cs.Border == "none" {
+		st.Border = nil
+	} else if cs.Border != "" {
+		var borders []excelize.Border
+		if strings.ContainsRune(cs.Border, 't') {
+			borders = append(borders, excelize.Border{Type: "top", Color: "475569", Style: 1})
+		}
+		if strings.ContainsRune(cs.Border, 'B') {
+			borders = append(borders, excelize.Border{Type: "bottom", Color: "475569", Style: 2})
+		} else if strings.ContainsRune(cs.Border, 'b') {
+			borders = append(borders, excelize.Border{Type: "bottom", Color: "475569", Style: 1})
+		}
+		if strings.ContainsRune(cs.Border, 'l') {
+			borders = append(borders, excelize.Border{Type: "left", Color: "475569", Style: 1})
+		}
+		if strings.ContainsRune(cs.Border, 'r') {
+			borders = append(borders, excelize.Border{Type: "right", Color: "475569", Style: 1})
+		}
+		st.Border = borders
+	}
+
+	if cs.NumFmt == "General" {
+		st.NumFmt = 0
+		st.CustomNumFmt = nil
+	} else if cs.NumFmt != "" {
+		if id, ok := builtinNumFmtToID[cs.NumFmt]; ok {
+			st.NumFmt = id
+			st.CustomNumFmt = nil
+		} else {
+			nf := cs.NumFmt
+			st.CustomNumFmt = &nf
+			st.NumFmt = 0
+		}
+	}
+}
+
+// resolvePatchedStyleID applies the managed CellStyle fields onto the cell's
+// existing excelize style, preserving unmanaged fields (Protection, font
+// family, and Border/NumFmt when empty in cs), and returns the target style ID
+// plus the cell's existing baseIdx.
+func resolvePatchedStyleID(
+	f *excelize.File,
+	sheet, cellName string,
+	cs *CellStyle,
+	isSheetNew bool,
+	baseStyleCache map[int]*excelize.Style,
+	patchCache map[stylePatchKey]int,
+	styleIDs map[string]int,
+) (targetID, baseIdx int, err error) {
+	if !isSheetNew {
+		baseIdx, err = f.GetCellStyle(sheet, cellName)
+		if err != nil {
+			baseIdx = 0
+		}
+	}
+	pkey := stylePatchKey{baseIdx: baseIdx, cs: *cs}
+	if id, ok := patchCache[pkey]; ok {
+		return id, baseIdx, nil
+	}
+
+	baseSt, ok := baseStyleCache[baseIdx]
+	if !ok {
+		if cur, err := f.GetStyle(baseIdx); err == nil {
+			baseSt = cur
+		}
+		baseStyleCache[baseIdx] = baseSt
+	}
+
+	var st excelize.Style
+	if baseSt != nil {
+		st = *baseSt
+	}
+	applyCellStyle(&st, cs)
+
 	key, _ := json.Marshal(&st)
-	id, ok := dedup[string(key)]
+	id, ok := styleIDs[string(key)]
 	if !ok {
 		if id, err = f.NewStyle(&st); err != nil {
-			return err
+			return 0, baseIdx, err
 		}
-		dedup[string(key)] = id
+		styleIDs[string(key)] = id
 	}
-	return f.SetCellStyle(sheet, cell, cell, id)
+	patchCache[pkey] = id
+	return id, baseIdx, nil
+}
+
+func saveSheetMerges(f *excelize.File, name string, merges []Merge, isSheetNew bool) {
+	if isSheetNew && len(merges) == 0 {
+		return
+	}
+	want := make(map[string]bool, len(merges))
+	for _, m := range merges {
+		// Merge is 0-based + span; coords are 1-based, so end = base+span.
+		start, err1 := excelize.CoordinatesToCellName(m.C+1, m.R+1)
+		end, err2 := excelize.CoordinatesToCellName(m.C+m.CS, m.R+m.RS)
+		if err1 != nil || err2 != nil {
+			continue // skip invalid coordinates
+		}
+		want[start+":"+end] = true
+	}
+	if isSheetNew {
+		for key := range want {
+			if start, end, ok := strings.Cut(key, ":"); ok {
+				_ = f.MergeCell(name, start, end)
+			}
+		}
+		return
+	}
+	existing, err := f.GetMergeCells(name, true)
+	have := make(map[string]bool, len(existing))
+	if err == nil {
+		for _, mc := range existing {
+			have[mc.GetStartAxis()+":"+mc.GetEndAxis()] = true
+		}
+	}
+	same := err == nil && len(have) == len(want)
+	if same {
+		for k := range have {
+			if !want[k] {
+				same = false
+				break
+			}
+		}
+	}
+	if same {
+		return
+	}
+	for key := range have {
+		if !want[key] {
+			if start, end, ok := strings.Cut(key, ":"); ok {
+				_ = f.UnmergeCell(name, start, end)
+			}
+		}
+	}
+	for key := range want {
+		if !have[key] {
+			if start, end, ok := strings.Cut(key, ":"); ok {
+				_ = f.MergeCell(name, start, end)
+			}
+		}
+	}
+}
+
+func saveSheetColWidths(f *excelize.File, name string, colWidths []int, colNames []string, isSheetNew bool) {
+	colNameAt := func(i int) string {
+		if i < len(colNames) {
+			return colNames[i]
+		}
+		col, err := excelize.ColumnNumberToName(i + 1)
+		if err != nil {
+			return ""
+		}
+		return col
+	}
+	type colRun struct {
+		start int
+		end   int
+		chars float64
+	}
+	var runs []colRun
+	for i, w := range colWidths {
+		chars := float64(w-5) / 7
+		if chars < 1 {
+			continue
+		}
+		col := colNameAt(i)
+		if col == "" {
+			continue
+		}
+		if !isSheetNew {
+			if curW, err := f.GetColWidth(name, col); err == nil && math.Abs(curW-chars) < 1e-6 {
+				continue
+			}
+		}
+		if n := len(runs); n > 0 && runs[n-1].end == i-1 && runs[n-1].chars == chars {
+			runs[n-1].end = i
+		} else {
+			runs = append(runs, colRun{start: i, end: i, chars: chars})
+		}
+	}
+	for _, run := range runs {
+		startCol := colNameAt(run.start)
+		endCol := colNameAt(run.end)
+		if startCol != "" && endCol != "" {
+			_ = f.SetColWidth(name, startCol, endCol, run.chars)
+		}
+	}
 }
 
 func saveXLSX(doc *Doc, savePath string) error {
@@ -417,28 +809,132 @@ func saveXLSX(doc *Doc, savePath string) error {
 	}
 
 	keep := map[string]bool{} // resolved sheet names to retain
+	seenSheet := map[string]bool{}
 	styleIDs := map[string]int{}
+	patchCache := map[stylePatchKey]int{}
+	baseStyleCache := map[int]*excelize.Style{}
+	hasFormula := false
+
 	for _, sh := range doc.Sheets {
-		name, err := resolveSheet(f, sh)
+		name, created, err := resolveSheet(f, sh)
 		if err != nil {
 			return err
 		}
 		keep[name] = true
+		isSheetNew := (isNew || created) && !seenSheet[name]
+		seenSheet[name] = true
+
+		maxCols := 0
+		for _, row := range sh.Cells {
+			if len(row) > maxCols {
+				maxCols = len(row)
+			}
+		}
+		colNames := make([]string, maxCols)
+		for c := 0; c < maxCols; c++ {
+			col, err := excelize.ColumnNumberToName(c + 1)
+			if err != nil {
+				return err
+			}
+			colNames[c] = col
+		}
+
+		var origRows [][]string
+		var origRowsOK bool
+		if !isSheetNew {
+			if rows, err := f.GetRows(name); err == nil {
+				origRows = rows
+				origRowsOK = true
+			}
+		}
+
 		for r, row := range sh.Cells {
+			rowStr := strconv.Itoa(r + 1)
+			runStart, runEnd, runID := -1, -1, 0
+			flushStyleRun := func() error {
+				if runStart >= 0 {
+					if err := f.SetCellStyle(name, colNames[runStart]+rowStr, colNames[runEnd]+rowStr, runID); err != nil {
+						return err
+					}
+					runStart = -1
+				}
+				return nil
+			}
 			for c, cell := range row {
-				cellName, err := excelize.CoordinatesToCellName(c+1, r+1)
-				if err != nil {
-					return err
+				cellName := colNames[c] + rowStr
+				if cell.V == "" {
+					origEmpty := isSheetNew || (origRowsOK && (r >= len(origRows) || c >= len(origRows[r]) || origRows[r][c] == ""))
+					if !origEmpty && !keepFormula(f, name, cellName, cell.V) {
+						if setCellValue(f, name, cellName, cell.V, cell.S) {
+							hasFormula = true
+						}
+					}
+				} else if isSheetNew || !keepFormula(f, name, cellName, cell.V) {
+					if setCellValue(f, name, cellName, cell.V, cell.S) {
+						hasFormula = true
+					}
 				}
-				if !keepFormula(f, name, cellName, cell.V) {
-					setCellValue(f, name, cellName, cell.V)
-				}
+
+				needSetStyle := false
+				targetID := 0
 				if cell.S != nil {
-					if err := patchCellStyle(f, name, cellName, cell.S, styleIDs); err != nil {
+					var baseIdx int
+					targetID, baseIdx, err = resolvePatchedStyleID(f, name, cellName, cell.S, isSheetNew, baseStyleCache, patchCache, styleIDs)
+					if err != nil {
+						return err
+					}
+					if targetID != baseIdx {
+						needSetStyle = true
+					}
+				}
+				if needSetStyle {
+					if runStart >= 0 && runID == targetID && runEnd == c-1 {
+						runEnd = c
+					} else {
+						if err := flushStyleRun(); err != nil {
+							return err
+						}
+						runStart = c
+						runEnd = c
+						runID = targetID
+					}
+				} else if runStart >= 0 {
+					if err := flushStyleRun(); err != nil {
 						return err
 					}
 				}
 			}
+			if err := flushStyleRun(); err != nil {
+				return err
+			}
+		}
+		if sh.Merges != nil {
+			// field present (even as []) → replace the sheet's whole merge set;
+			// field absent (nil) → leave existing merges untouched.
+			saveSheetMerges(f, name, sh.Merges, isSheetNew)
+		}
+		if sh.ColWidths != nil {
+			// field present → apply per-column widths; px → chars ≈ (px-5)/7
+			// (inverse of load's int(w*7+5)). w<=0 / chars<1 → skip the column.
+			saveSheetColWidths(f, name, sh.ColWidths, colNames, isSheetNew)
+		}
+		if sh.FreezeRow > 0 || sh.FreezeCol > 0 {
+			topLeft, _ := excelize.CoordinatesToCellName(sh.FreezeCol+1, sh.FreezeRow+1)
+			activePane := "bottomLeft"
+			if sh.FreezeRow > 0 && sh.FreezeCol > 0 {
+				activePane = "bottomRight"
+			} else if sh.FreezeCol > 0 {
+				activePane = "topRight"
+			}
+			_ = f.SetPanes(name, &excelize.Panes{
+				Freeze:      true,
+				XSplit:      sh.FreezeCol,
+				YSplit:      sh.FreezeRow,
+				TopLeftCell: topLeft,
+				ActivePane:  activePane,
+			})
+		} else if sh.ClearFreeze {
+			_ = f.SetPanes(name, &excelize.Panes{Freeze: false, Split: false})
 		}
 	}
 	if len(keep) == 0 { // nothing in payload — leave sheets alone (also keeps a fresh file valid)
@@ -448,6 +944,9 @@ func saveXLSX(doc *Doc, savePath string) error {
 		if !keep[n] {
 			_ = f.DeleteSheet(n)
 		}
+	}
+	if hasFormula {
+		_ = f.UpdateLinkedValue()
 	}
 	return f.SaveAs(savePath)
 }

@@ -3,46 +3,856 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>GOffice</title>
+<title>Pagey</title>
+<link rel="icon" type="image/svg+xml" href="favicon.svg">
 <link rel="stylesheet" href="bundle.css">
 </head>
-<body data-kind="none">
-<header id="toolbar">
-  <div class="tgroup">
-    <button id="btn-open" title="Cmd+O">打开</button>
-    <button id="btn-save" class="primary" title="Cmd+S">保存</button>
-    <button id="btn-saveas" title="Cmd+Shift+S">另存为</button>
-    <button id="btn-new" title="新建空白表格">新建</button>
-  </div>
-  <span class="tsep"></span>
-  <div class="tgroup" id="fmt">
-    <button class="fbtn" id="fmt-b" title="加粗 Cmd+B"><b>B</b></button>
-    <button class="fbtn" id="fmt-i" title="斜体 Cmd+I"><i>I</i></button>
-    <button class="fbtn" id="fmt-u" title="下划线 Cmd+U"><u>U</u></button>
-    <span class="fsep"></span>
-    <label class="cbtn" title="字体颜色">
-      <span class="cglyph">A</span><i class="cbar" id="fmt-color-bar"></i>
-      <input type="color" id="fmt-color" value="#000000">
-    </label>
-    <label class="cbtn" title="填充颜色">
-      <span class="cglyph">底</span><i class="cbar" id="fmt-bg-bar"></i>
-      <input type="color" id="fmt-bg" value="#ffffff">
-    </label>
-    <span class="fsep"></span>
-    <button class="fbtn" id="fmt-al" title="左对齐">左</button>
-    <button class="fbtn" id="fmt-ac" title="居中">中</button>
-    <button class="fbtn" id="fmt-ar" title="右对齐">右</button>
-  </div>
-  <span id="docname"><i id="dirty-dot"></i><span id="name-text"></span></span>
-</header>
-<div id="bar">
-  <input id="namebox" spellcheck="false" autocomplete="off">
-  <span id="fx-label">fx</span>
-  <input id="fx-input" spellcheck="false" autocomplete="off">
+<body data-kind="none" data-toolbar-open="0">
+<div id="app-bg-layer" aria-hidden="true"></div>
+<div id="titlebar-drag" aria-hidden="true"></div>
+<div id="win-controls" aria-label="窗口控制">
+  <button id="win-close" class="win-ctrl win-ctrl-close" type="button" aria-label="关闭窗口" title="关闭窗口">
+    <svg width="8" height="8" viewBox="0 0 8 8" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true">
+      <path d="M1.8 1.8l4.4 4.4M6.2 1.8l-4.4 4.4"/>
+    </svg>
+  </button>
+  <button id="win-min" class="win-ctrl win-ctrl-min" type="button" aria-label="最小化" title="最小化">
+    <svg width="8" height="8" viewBox="0 0 8 8" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true">
+      <path d="M1.5 4h5"/>
+    </svg>
+  </button>
+  <button id="win-zoom" class="win-ctrl win-ctrl-zoom" type="button" aria-label="最大化或还原" title="最大化或还原">
+    <svg width="8" height="8" viewBox="0 0 8 8" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M2 5.8V2h3.8M6 2.2V6H2.2"/>
+    </svg>
+  </button>
 </div>
-<div id="main"></div>
-<nav id="tabs"></nav>
-<footer id="status"><span id="status-msg"></span><span id="status-right"></span></footer>
+
+<div id="welcome-utils">
+  <button id="welcome-appear" class="icon-btn tip-right" type="button" data-tip="外观与字体" aria-label="外观与字体" aria-haspopup="dialog" aria-expanded="false">
+    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M2.5 4.2h11M2.5 8h11M2.5 11.8h11"/>
+      <circle cx="5.5" cy="4.2" r="1.4" fill="currentColor" stroke="none"/>
+      <circle cx="10.5" cy="8" r="1.4" fill="currentColor" stroke="none"/>
+      <circle cx="6.8" cy="11.8" r="1.4" fill="currentColor" stroke="none"/>
+    </svg>
+  </button>
+  <button id="welcome-style" class="icon-btn tip-right" type="button" data-tip="切换界面风格" aria-label="切换界面风格" aria-pressed="false">
+    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <rect x="2" y="2.8" width="12" height="10.4" rx="2.8"/>
+      <path d="M2 6h12"/>
+      <circle cx="4.6" cy="4.4" r="0.55" fill="currentColor" stroke="none"/>
+      <circle cx="6.7" cy="4.4" r="0.55" fill="currentColor" stroke="none"/>
+    </svg>
+  </button>
+  <button id="welcome-theme" class="icon-btn tip-right" type="button" data-tip="切换主题" aria-label="切换主题">
+    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <circle cx="8" cy="8" r="3"/>
+      <path d="M8 1.75v1.5M8 12.75v1.5M3.58 3.58l1.06 1.06M11.36 11.36l1.06 1.06M1.75 8h1.5M12.75 8h1.5M3.58 12.42l1.06-1.06M11.36 4.64l1.06-1.06"/>
+    </svg>
+  </button>
+  <button id="welcome-help" class="icon-btn tip-right" type="button" data-tip="快捷键 (⌘/)" aria-label="快捷键">
+    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <circle cx="8" cy="8" r="6"/>
+      <path d="M6.3 6.2a1.75 1.75 0 0 1 3.35.6c0 1.15-1.65 1.5-1.65 2.45"/>
+      <path d="M8 11.75h.01"/>
+    </svg>
+  </button>
+</div>
+
+<div id="doc-tabs-bar" role="tablist" aria-label="已打开文档">
+  <button id="brand-logo" class="brand-logo tip-left" type="button" data-tip="收起标签页" aria-label="收起或展开标签页" aria-expanded="true">
+    <span id="brand-logo-svg" class="brand-logo-svg" aria-hidden="true"></span>
+    <span id="brand-tab-count" class="brand-tab-count" aria-hidden="true"></span>
+  </button>
+  <div id="doc-tabs" class="doc-tabs-scroll"></div>
+  <button id="doc-tab-add" type="button" class="doc-tab-add" data-tip="新建标签页 (⌘T)" aria-label="新建标签页">
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M8 3.2v9.6M3.2 8h9.6"/>
+    </svg>
+  </button>
+</div>
+
+<header id="header">
+  <div class="header-left">
+    <span id="doc-badge" class="doc-badge tip-left" aria-hidden="true"></span>
+    <div id="doc-meta">
+      <span id="name-text"></span>
+      <button id="btn-reveal" class="doc-reveal-btn tip-left hidden" type="button" data-tip="打开文件所在位置 (⌥⌘R)" aria-label="打开文件所在位置">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h2.8l1.3 1.5h4.9A1.5 1.5 0 0 1 14 6v6a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 12z"/>
+          <path d="M6.8 9.2h3.7M8.9 7.4l1.8 1.8-1.8 1.8"/>
+        </svg>
+      </button>
+      <span id="dirty-pill"><i id="dirty-dot"></i><span>未保存</span></span>
+    </div>
+  </div>
+  <div class="header-actions">
+    <button id="btn-toolbar" class="icon-btn toolbar-toggle is-collapsed" type="button" data-tip="展开工具栏" aria-label="展开或收起工具栏" aria-expanded="false">
+      <span id="btn-toolbar-svg" class="toolbar-toggle-svg" aria-hidden="true"></span>
+    </button>
+    <span class="hsep"></span>
+    <div class="header-group">
+      <button id="btn-open" type="button" data-tip="打开 (⌘O)">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h2.8l1.4 1.5h4.8A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5z"/>
+        </svg>
+        <span>打开</span>
+      </button>
+      <button id="btn-recent" type="button" data-tip="历史打开文件 (⇧⌘O)" aria-haspopup="dialog" aria-expanded="false">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="8" cy="8" r="5.75"/>
+          <path d="M8 4.75V8l2.25 1.5"/>
+        </svg>
+        <span>最近</span>
+        <svg class="chevron" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="m4.5 6 3.5 4 3.5-4"/>
+        </svg>
+      </button>
+      <button id="btn-new" type="button" data-tip="新建文件 (⌘N)">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M9.5 2H4.5A1.5 1.5 0 0 0 3 3.5v9A1.5 1.5 0 0 0 4.5 14h7a1.5 1.5 0 0 0 1.5-1.5V5.5z"/>
+          <path d="M9.5 2v3.5H13M8 7.5v4M6 9.5h4"/>
+        </svg>
+        <span>新建</span>
+      </button>
+    </div>
+    <span class="hsep"></span>
+    <div class="header-utils">
+      <button id="btn-find" type="button" data-tip="查找与替换 (⌘F)">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="7" cy="7" r="4.5"/>
+          <path d="m10.5 10.5 3.5 3.5"/>
+        </svg>
+        <span>查找</span>
+      </button>
+      <button id="btn-outline" class="outline-only" type="button" data-tip="文档大纲">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="2" y="2.5" width="12" height="11" rx="1.5"/>
+          <path d="M6 2.5v11M8.5 6h3M8.5 8.5h3M8.5 11h2"/>
+        </svg>
+        <span>大纲</span>
+      </button>
+      <span class="hsep"></span>
+      <button id="btn-appear" class="icon-btn tip-right" type="button" data-tip="外观与字体" aria-label="外观与字体" aria-haspopup="dialog" aria-expanded="false">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M2.5 4.2h11M2.5 8h11M2.5 11.8h11"/>
+          <circle cx="5.5" cy="4.2" r="1.4" fill="currentColor" stroke="none"/>
+          <circle cx="10.5" cy="8" r="1.4" fill="currentColor" stroke="none"/>
+          <circle cx="6.8" cy="11.8" r="1.4" fill="currentColor" stroke="none"/>
+        </svg>
+      </button>
+      <button id="btn-style" class="icon-btn tip-right" type="button" data-tip="切换界面风格" aria-label="切换界面风格" aria-pressed="false">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="2" y="2.8" width="12" height="10.4" rx="2.8"/>
+          <path d="M2 6h12"/>
+          <circle cx="4.6" cy="4.4" r="0.55" fill="currentColor" stroke="none"/>
+          <circle cx="6.7" cy="4.4" r="0.55" fill="currentColor" stroke="none"/>
+        </svg>
+      </button>
+      <button id="btn-theme" class="icon-btn tip-right" type="button" data-tip="切换主题" aria-label="切换主题">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="8" cy="8" r="3"/>
+          <path d="M8 1.75v1.5M8 12.75v1.5M3.58 3.58l1.06 1.06M11.36 11.36l1.06 1.06M1.75 8h1.5M12.75 8h1.5M3.58 12.42l1.06-1.06M11.36 4.64l1.06-1.06"/>
+        </svg>
+      </button>
+      <button id="btn-help" class="icon-btn tip-right" type="button" data-tip="快捷键 (⌘/)" aria-label="快捷键">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="8" cy="8" r="6"/>
+          <path d="M6.3 6.2a1.75 1.75 0 0 1 3.35.6c0 1.15-1.65 1.5-1.65 2.45"/>
+          <path d="M8 11.75h.01"/>
+        </svg>
+      </button>
+    </div>
+    <span class="hsep"></span>
+    <div class="header-group">
+      <button id="btn-saveas" class="tip-right" type="button" data-tip="另存为 (⇧⌘S)">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M9.5 2H4.5A1.5 1.5 0 0 0 3 3.5v9A1.5 1.5 0 0 0 4.5 14h7a1.5 1.5 0 0 0 1.5-1.5V5.5z"/>
+          <path d="M9.5 2v3.5H13M8 11.5v-4M6.2 9.3 8 7.5l1.8 1.8"/>
+        </svg>
+        <span>另存为</span>
+      </button>
+      <button id="btn-save" class="tip-right" type="button" data-tip="保存 (⌘S)">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M3 3.5A1.5 1.5 0 0 1 4.5 2h6.2L13 4.3v8.2a1.5 1.5 0 0 1-1.5 1.5h-7A1.5 1.5 0 0 1 3 12.5z"/>
+          <path d="M5.5 2v3.5h4.5V2M5.5 14v-4h5v4"/>
+        </svg>
+        <span>保存</span>
+      </button>
+    </div>
+  </div>
+</header>
+
+<div id="fmt-dock">
+  <div id="fmt-bar">
+    <button class="fmt-drag-handle tip-left" id="fmt-drag-handle" type="button" data-tip="拖动移动 · 点击切换位置" aria-label="拖动或调整工具栏位置">
+      <svg width="12" height="16" viewBox="0 0 12 16" fill="currentColor" aria-hidden="true">
+        <circle cx="4" cy="4" r="1.15"/><circle cx="8" cy="4" r="1.15"/>
+        <circle cx="4" cy="8" r="1.15"/><circle cx="8" cy="8" r="1.15"/>
+        <circle cx="4" cy="12" r="1.15"/><circle cx="8" cy="12" r="1.15"/>
+      </svg>
+    </button>
+    <div class="tgroup" id="fmt-history">
+      <button class="fbtn tip-left" id="fmt-undo" type="button" data-tip="撤销 (⌘Z)" aria-label="撤销">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M3.5 6.5h6.75a3.25 3.25 0 1 1 0 6.5H8"/>
+          <path d="M6 4 3.5 6.5 6 9"/>
+        </svg>
+      </button>
+      <button class="fbtn" id="fmt-redo" type="button" data-tip="重做 (⇧⌘Z)" aria-label="重做">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12.5 6.5H5.75a3.25 3.25 0 1 0 0 6.5H8"/>
+          <path d="M10 4 12.5 6.5 10 9"/>
+        </svg>
+      </button>
+    </div>
+    <span class="fsep"></span>
+
+    <div class="tgroup" id="fmt-xlsx">
+      <button class="fbtn" id="fmt-painter" type="button" data-tip="格式刷（双击锁定）" aria-label="格式刷">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="2.5" y="2.5" width="9" height="4" rx="1"/>
+          <path d="M11.5 4.5H13a1 1 0 0 1 1 1v1.5a1 1 0 0 1-1 1H8.2a1 1 0 0 0-1 1v1"/>
+          <rect x="6" y="10" width="2.4" height="3.8" rx="1"/>
+        </svg>
+      </button>
+      <span class="fsep"></span>
+      <button class="fbtn" id="fmt-b" type="button" data-tip="加粗 (⌘B)" aria-label="加粗">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M5 3.5h3.8a2.25 2.25 0 0 1 0 4.5H5zM5 8h4.3a2.25 2.25 0 0 1 0 4.5H5z"/>
+        </svg>
+      </button>
+      <button class="fbtn" id="fmt-i" type="button" data-tip="斜体 (⌘I)" aria-label="斜体">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M10 3.5H6.5M9.5 12.5H6M8.8 3.5l-1.6 9"/>
+        </svg>
+      </button>
+      <button class="fbtn" id="fmt-u" type="button" data-tip="下划线 (⌘U)" aria-label="下划线">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M5 3.5v4a3 3 0 0 0 6 0v-4M4 13h8"/>
+        </svg>
+      </button>
+      <button class="fbtn" id="fmt-s" type="button" data-tip="删除线 (⇧⌘X)" aria-label="删除线">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M10.7 4.8C10.2 3.9 9.2 3.5 8 3.5c-1.7 0-2.8.85-2.8 2.15 0 1.35 1 1.9 2.8 2.2 1.9.35 3 .9 3 2.35 0 1.4-1.2 2.3-3 2.3-1.4 0-2.5-.5-3-1.45"/>
+          <path d="M3 8h10"/>
+        </svg>
+      </button>
+      <span class="size-wrap" data-tip="字号">
+        <span class="select-rail-label" aria-hidden="true">Aa</span>
+        <select id="fmt-size" class="fmt-select" aria-label="字号" data-tip="字号">
+          <option value="">字号</option>
+          <option value="9">9</option>
+          <option value="10">10</option>
+          <option value="11">11</option>
+          <option value="12">12</option>
+          <option value="13">13</option>
+          <option value="14">14</option>
+          <option value="16">16</option>
+          <option value="18">18</option>
+          <option value="20">20</option>
+          <option value="24">24</option>
+          <option value="28">28</option>
+        </select>
+        <svg class="select-caret" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="m4.5 6 3.5 4 3.5-4"/>
+        </svg>
+      </span>
+      <span class="fsep"></span>
+      <button class="cbtn" id="fmt-color-btn" type="button" data-tip="字体颜色" aria-label="字体颜色">
+        <span class="cglyph">A</span><i class="cbar" id="fmt-color-bar"></i>
+      </button>
+      <button class="cbtn" id="fmt-bg-btn" type="button" data-tip="填充颜色" aria-label="填充颜色">
+        <span class="cglyph">底</span><i class="cbar" id="fmt-bg-bar"></i>
+      </button>
+      <button class="fbtn fbtn-menu" id="fmt-border-btn" type="button" data-tip="边框" aria-label="边框">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="2.5" y="2.5" width="11" height="11" rx="1.2"/>
+          <path d="M8 2.5v11M2.5 8h11"/>
+        </svg>
+        <svg class="fbtn-caret" width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="m4.5 6 3.5 4 3.5-4"/>
+        </svg>
+      </button>
+      <span class="fsep"></span>
+      <button class="fbtn" id="fmt-al" type="button" data-tip="左对齐" aria-label="左对齐">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M2.5 4h11M2.5 8h7M2.5 12h9"/>
+        </svg>
+      </button>
+      <button class="fbtn" id="fmt-ac" type="button" data-tip="居中对齐" aria-label="居中对齐">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M2.5 4h11M4.5 8h7M3.5 12h9"/>
+        </svg>
+      </button>
+      <button class="fbtn" id="fmt-ar" type="button" data-tip="右对齐" aria-label="右对齐">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M2.5 4h11M6.5 8h7M4.5 12h9"/>
+        </svg>
+      </button>
+      <button class="fbtn fbtn-menu" id="fmt-valign-btn" type="button" data-tip="垂直对齐" aria-label="垂直对齐">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M3 2.5h10M3 13.5h10M8 5v6M6 6.8 8 5l2 1.8M6 9.2 8 11l2-1.8"/>
+        </svg>
+        <svg class="fbtn-caret" width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="m4.5 6 3.5 4 3.5-4"/>
+        </svg>
+      </button>
+      <button class="fbtn" id="fmt-wrap" type="button" data-tip="自动换行" aria-label="自动换行">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M2.5 4h11M2.5 8h5.5"/>
+          <path d="M8.5 12.5h4a1.5 1.5 0 0 0 0-3H9.7"/>
+          <path d="M11.2 8 9.7 9.5l1.5 1.5"/>
+        </svg>
+      </button>
+      <span class="fsep"></span>
+      <button class="fbtn fbtn-menu" id="fmt-numfmt-btn" type="button" data-tip="数字格式" aria-label="数字格式">
+        <span class="fbtn-glyph">0.0</span>
+        <svg class="fbtn-caret" width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="m4.5 6 3.5 4 3.5-4"/>
+        </svg>
+      </button>
+      <button class="fbtn" id="fmt-merge" type="button" data-tip="合并/拆分单元格" aria-label="合并/拆分单元格">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="2.5" y="3.5" width="11" height="9" rx="1.5"/>
+          <path d="M6 8h4M7.2 6.6 5.8 8l1.4 1.4M8.8 6.6 10.2 8 8.8 9.4"/>
+        </svg>
+      </button>
+      <button class="fbtn" id="fmt-clear" type="button" data-tip="清除格式" aria-label="清除格式">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="m7 12.5 6.2-6.2a1.4 1.4 0 0 0 0-2L11.7 2.8a1.4 1.4 0 0 0-2 0L2.8 9.7a1.4 1.4 0 0 0 0 2l1.8 1.8H13"/>
+          <path d="m5.3 7.2 3.5 3.5"/>
+        </svg>
+      </button>
+      <span class="fsep"></span>
+      <button class="fbtn" id="fmt-ins-row" type="button" data-tip="插入行" aria-label="插入行">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="2.5" y="2.5" width="11" height="3.5" rx="0.8"/>
+          <path d="M8 8.5v5M5.5 11h5"/>
+        </svg>
+      </button>
+      <button class="fbtn" id="fmt-del-row" type="button" data-tip="删除行" aria-label="删除行">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="2.5" y="2.5" width="11" height="3.5" rx="0.8"/>
+          <path d="M5.5 11h5"/>
+        </svg>
+      </button>
+      <button class="fbtn" id="fmt-ins-col" type="button" data-tip="插入列" aria-label="插入列">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="2.5" y="2.5" width="3.5" height="11" rx="0.8"/>
+          <path d="M8.5 8h5M11 5.5v5"/>
+        </svg>
+      </button>
+      <button class="fbtn" id="fmt-del-col" type="button" data-tip="删除列" aria-label="删除列">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="2.5" y="2.5" width="3.5" height="11" rx="0.8"/>
+          <path d="M8.5 8h5"/>
+        </svg>
+      </button>
+      <button class="fbtn" id="fmt-autofit" type="button" data-tip="自适应列宽" aria-label="自适应列宽">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M2.5 3v10M13.5 3v10M5 8h6M6.8 6.2 5 8l1.8 1.8M9.2 6.2 11 8 9.2 9.8"/>
+        </svg>
+      </button>
+      <span class="fsep"></span>
+      <button class="fbtn fbtn-menu" id="fmt-autosum" type="button" data-tip="自动求和 (公式)" aria-label="自动求和">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 4.5V3.5H4.5L9 8l-4.5 4.5H12v-1"/>
+        </svg>
+        <svg class="fbtn-caret" width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="m4.5 6 3.5 4 3.5-4"/>
+        </svg>
+      </button>
+      <button class="fbtn fbtn-menu" id="fmt-sort-btn" type="button" data-tip="排序" aria-label="排序">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M3 6.8 4.75 2.8l1.75 4M3.5 5.6h2.5"/>
+          <path d="M3.2 9.2h3.1l-3.1 4h3.1"/>
+          <path d="M11.5 2.8v10.4M9.4 11.1 11.5 13.2l2.1-2.1"/>
+        </svg>
+        <svg class="fbtn-caret" width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="m4.5 6 3.5 4 3.5-4"/>
+        </svg>
+      </button>
+      <button class="fbtn" id="fmt-freeze-btn" type="button" data-tip="冻结窗格" aria-label="冻结窗格">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M2.5 6h11V3.9a1.4 1.4 0 0 0-1.4-1.4H3.9A1.4 1.4 0 0 0 2.5 3.9V6z" fill="currentColor" fill-opacity="0.2" stroke="none"/>
+          <rect x="2.5" y="2.5" width="11" height="11" rx="1.4"/>
+          <path d="M2.5 6h11M6.5 2.5v11"/>
+        </svg>
+      </button>
+    </div>
+
+    <div class="tgroup" id="fmt-csv">
+      <button class="fbtn" id="csv-ins-row" type="button" data-tip="插入行" aria-label="插入行">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="2.5" y="2.5" width="11" height="3.5" rx="0.8"/>
+          <path d="M8 8.5v5M5.5 11h5"/>
+        </svg>
+      </button>
+      <button class="fbtn" id="csv-del-row" type="button" data-tip="删除行" aria-label="删除行">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="2.5" y="2.5" width="11" height="3.5" rx="0.8"/>
+          <path d="M5.5 11h5"/>
+        </svg>
+      </button>
+      <button class="fbtn" id="csv-ins-col" type="button" data-tip="插入列" aria-label="插入列">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="2.5" y="2.5" width="3.5" height="11" rx="0.8"/>
+          <path d="M8.5 8h5M11 5.5v5"/>
+        </svg>
+      </button>
+      <button class="fbtn" id="csv-del-col" type="button" data-tip="删除列" aria-label="删除列">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="2.5" y="2.5" width="3.5" height="11" rx="0.8"/>
+          <path d="M8.5 8h5"/>
+        </svg>
+      </button>
+      <button class="fbtn" id="csv-autofit" type="button" data-tip="自适应列宽" aria-label="自适应列宽">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M2.5 3v10M13.5 3v10M5 8h6M6.8 6.2 5 8l1.8 1.8M9.2 6.2 11 8 9.2 9.8"/>
+        </svg>
+      </button>
+      <span class="fsep"></span>
+      <button class="fbtn fbtn-menu" id="csv-sort-btn" type="button" data-tip="排序" aria-label="排序">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M3 6.8 4.75 2.8l1.75 4M3.5 5.6h2.5"/>
+          <path d="M3.2 9.2h3.1l-3.1 4h3.1"/>
+          <path d="M11.5 2.8v10.4M9.4 11.1 11.5 13.2l2.1-2.1"/>
+        </svg>
+        <svg class="fbtn-caret" width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="m4.5 6 3.5 4 3.5-4"/>
+        </svg>
+      </button>
+      <span class="csv-note">CSV 纯文本模式（不支持样式与多工作表）</span>
+    </div>
+
+    <div class="tgroup" id="fmt-docx">
+      <button class="fbtn" id="docx-painter" type="button" data-tip="格式刷（双击锁定）" aria-label="格式刷">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="2.5" y="2.5" width="9" height="4" rx="1"/>
+          <path d="M11.5 4.5H13a1 1 0 0 1 1 1v1.5a1 1 0 0 1-1 1H8.2a1 1 0 0 0-1 1v1"/>
+          <rect x="6" y="10" width="2.4" height="3.8" rx="1"/>
+        </svg>
+      </button>
+      <span class="fsep"></span>
+      <span class="style-wrap" data-tip="段落样式">
+        <span class="select-rail-label" aria-hidden="true">T</span>
+        <select id="docx-style" class="fmt-select" aria-label="段落样式" data-tip="段落样式">
+          <option value="Normal">正文</option>
+          <option value="Title">文档标题</option>
+          <option value="Heading1">标题 1</option>
+          <option value="Heading2">标题 2</option>
+          <option value="Heading3">标题 3</option>
+          <option value="Quote">引用</option>
+        </select>
+        <svg class="select-caret" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="m4.5 6 3.5 4 3.5-4"/>
+        </svg>
+      </span>
+      <span class="size-wrap" data-tip="字号">
+        <span class="select-rail-label" aria-hidden="true">Aa</span>
+        <select id="docx-size" class="fmt-select" aria-label="字号" data-tip="字号">
+          <option value="">字号</option>
+          <option value="9">9</option>
+          <option value="10">10</option>
+          <option value="11">11</option>
+          <option value="12">12</option>
+          <option value="14">14</option>
+          <option value="16">16</option>
+          <option value="18">18</option>
+          <option value="20">20</option>
+          <option value="24">24</option>
+          <option value="28">28</option>
+          <option value="36">36</option>
+        </select>
+        <svg class="select-caret" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="m4.5 6 3.5 4 3.5-4"/>
+        </svg>
+      </span>
+      <span class="fsep"></span>
+      <button class="fbtn" id="docx-b" type="button" data-tip="加粗 (⌘B)" aria-label="加粗">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M5 3.5h3.8a2.25 2.25 0 0 1 0 4.5H5zM5 8h4.3a2.25 2.25 0 0 1 0 4.5H5z"/>
+        </svg>
+      </button>
+      <button class="fbtn" id="docx-i" type="button" data-tip="斜体 (⌘I)" aria-label="斜体">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M10 3.5H6.5M9.5 12.5H6M8.8 3.5l-1.6 9"/>
+        </svg>
+      </button>
+      <button class="fbtn" id="docx-u" type="button" data-tip="下划线 (⌘U)" aria-label="下划线">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M5 3.5v4a3 3 0 0 0 6 0v-4M4 13h8"/>
+        </svg>
+      </button>
+      <button class="fbtn" id="docx-s" type="button" data-tip="删除线 (⇧⌘X)" aria-label="删除线">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M10.7 4.8C10.2 3.9 9.2 3.5 8 3.5c-1.7 0-2.8.85-2.8 2.15 0 1.35 1 1.9 2.8 2.2 1.9.35 3 .9 3 2.35 0 1.4-1.2 2.3-3 2.3-1.4 0-2.5-.5-3-1.45"/>
+          <path d="M3 8h10"/>
+        </svg>
+      </button>
+      <button class="cbtn" id="docx-color-btn" type="button" data-tip="文字颜色" aria-label="文字颜色">
+        <span class="cglyph">A</span><i class="cbar" id="docx-color-bar"></i>
+      </button>
+      <button class="cbtn" id="docx-bg-btn" type="button" data-tip="突出显示" aria-label="突出显示">
+        <span class="cglyph">底</span><i class="cbar" id="docx-bg-bar"></i>
+      </button>
+      <button class="fbtn" id="docx-clear" type="button" data-tip="清除格式" aria-label="清除格式">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="m7 12.5 6.2-6.2a1.4 1.4 0 0 0 0-2L11.7 2.8a1.4 1.4 0 0 0-2 0L2.8 9.7a1.4 1.4 0 0 0 0 2l1.8 1.8H13"/>
+          <path d="m5.3 7.2 3.5 3.5"/>
+        </svg>
+      </button>
+      <span class="fsep"></span>
+      <button class="fbtn" id="docx-al" type="button" data-tip="左对齐" aria-label="左对齐">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M2.5 4h11M2.5 8h7M2.5 12h9"/>
+        </svg>
+      </button>
+      <button class="fbtn" id="docx-ac" type="button" data-tip="居中对齐" aria-label="居中对齐">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M2.5 4h11M4.5 8h7M3.5 12h9"/>
+        </svg>
+      </button>
+      <button class="fbtn" id="docx-ar" type="button" data-tip="右对齐" aria-label="右对齐">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M2.5 4h11M6.5 8h7M4.5 12h9"/>
+        </svg>
+      </button>
+      <button class="fbtn" id="docx-aj" type="button" data-tip="两端对齐" aria-label="两端对齐">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M2.5 4h11M2.5 8h11M2.5 12h11"/>
+        </svg>
+      </button>
+      <button class="fbtn fbtn-menu" id="docx-spacing-btn" type="button" data-tip="行距" aria-label="行距">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M4 3.5v9M2.3 5.2 4 3.5l1.7 1.7M2.3 10.8 4 12.5l1.7-1.7"/>
+          <path d="M8 4.5h5.5M8 8h5.5M8 11.5h5.5"/>
+        </svg>
+        <svg class="fbtn-caret" width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="m4.5 6 3.5 4 3.5-4"/>
+        </svg>
+      </button>
+      <span class="fsep"></span>
+      <button class="fbtn" id="docx-list" type="button" data-tip="项目符号列表" aria-label="项目符号列表">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M6 4.5h7.5M6 8h7.5M6 11.5h7.5M2.75 4.5h.01M2.75 8h.01M2.75 11.5h.01"/>
+        </svg>
+      </button>
+      <button class="fbtn" id="docx-olist" type="button" data-tip="编号列表" aria-label="编号列表">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M7.2 4.5h6.3M7.2 8h6.3M7.2 11.5h6.3"/>
+          <path d="M2.8 3.2h.9v3M2.8 6.2h1.8"/>
+          <path d="M4.6 12.6H2.8c0-.8 1.8-1.4 1.8-2.2 0-.6-.5-1-1.1-1-.5 0-.8.2-1 .5"/>
+        </svg>
+      </button>
+      <button class="fbtn" id="docx-outdent" type="button" data-tip="减少缩进 (⇧Tab)" aria-label="减少缩进">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M2.5 3.5h11M7.5 6.5h6M7.5 9.5h6M2.5 12.5h11"/>
+          <path d="M5 6 2.5 8 5 10"/>
+        </svg>
+      </button>
+      <button class="fbtn" id="docx-indent" type="button" data-tip="增加缩进 (Tab)" aria-label="增加缩进">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M2.5 3.5h11M7.5 6.5h6M7.5 9.5h6M2.5 12.5h11"/>
+          <path d="M2.5 6 5 8l-2.5 2"/>
+        </svg>
+      </button>
+      <span class="fsep"></span>
+      <button class="fbtn" id="docx-hr" type="button" data-tip="插入分隔线" aria-label="插入分隔线">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M2.5 8h11"/>
+          <path d="M4.5 4.2h7M4.5 11.8h7" stroke-opacity="0.38"/>
+        </svg>
+      </button>
+      <button class="fbtn" id="docx-table" type="button" data-tip="插入表格" aria-label="插入表格">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="2.5" y="3" width="11" height="10" rx="1.5"/>
+          <path d="M2.5 6.3h11M2.5 9.7h11M6.2 3v10M9.8 3v10"/>
+        </svg>
+      </button>
+      <span id="docx-table-tools" class="tgroup hidden">
+        <span class="fsep"></span>
+        <button class="fbtn fbtn-text" id="docx-t-addrow" type="button" data-tip="在下方插入行">+行</button>
+        <button class="fbtn fbtn-text" id="docx-t-addcol" type="button" data-tip="在右侧插入列">+列</button>
+        <button class="fbtn fbtn-text" id="docx-t-delrow" type="button" data-tip="删除当前行">-行</button>
+        <button class="fbtn fbtn-text" id="docx-t-delcol" type="button" data-tip="删除当前列">-列</button>
+        <button class="fbtn fbtn-text" id="docx-t-deltable" type="button" data-tip="删除整个表格">删表</button>
+      </span>
+    </div>
+
+    <div class="tgroup" id="fmt-md">
+      <span class="style-wrap" data-tip="段落格式">
+        <span class="select-rail-label" aria-hidden="true">T</span>
+        <select id="md-block" class="fmt-select" aria-label="段落格式" data-tip="段落格式">
+          <option value="p">正文</option>
+          <option value="h1">标题 1</option>
+          <option value="h2">标题 2</option>
+          <option value="h3">标题 3</option>
+          <option value="h4">标题 4</option>
+          <option value="h5">标题 5</option>
+          <option value="h6">标题 6</option>
+          <option value="quote">引用</option>
+        </select>
+        <svg class="select-caret" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="m4.5 6 3.5 4 3.5-4"/>
+        </svg>
+      </span>
+      <span class="fsep"></span>
+      <button class="fbtn" id="md-b" type="button" data-tip="加粗 (⌘B)" aria-label="加粗">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M5 3.5h3.8a2.25 2.25 0 0 1 0 4.5H5zM5 8h4.3a2.25 2.25 0 0 1 0 4.5H5z"/>
+        </svg>
+      </button>
+      <button class="fbtn" id="md-i" type="button" data-tip="斜体 (⌘I)" aria-label="斜体">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M10 3.5H6.5M9.5 12.5H6M8.8 3.5l-1.6 9"/>
+        </svg>
+      </button>
+      <button class="fbtn" id="md-s" type="button" data-tip="删除线 (⇧⌘X)" aria-label="删除线">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M10.7 4.8C10.2 3.9 9.2 3.5 8 3.5c-1.7 0-2.8.85-2.8 2.15 0 1.35 1 1.9 2.8 2.2 1.9.35 3 .9 3 2.35 0 1.4-1.2 2.3-3 2.3-1.4 0-2.5-.5-3-1.45"/>
+          <path d="M3 8h10"/>
+        </svg>
+      </button>
+      <button class="fbtn" id="md-code" type="button" data-tip="行内代码 (⌘E)" aria-label="行内代码">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M5.5 4.5 2.2 8l3.3 3.5M10.5 4.5 13.8 8l-3.3 3.5"/>
+        </svg>
+      </button>
+      <button class="fbtn" id="md-link" type="button" data-tip="插入链接 (⌘K)" aria-label="插入链接">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M6.8 9.2 9.2 6.8M5.2 10.8a2.5 2.5 0 0 1 0-3.5l1.3-1.3a2.5 2.5 0 0 1 3.5 0M10.8 5.2a2.5 2.5 0 0 1 0 3.5L9.5 10a2.5 2.5 0 0 1-3.5 0"/>
+        </svg>
+      </button>
+      <button class="fbtn" id="md-image" type="button" data-tip="插入图片 (⌥⌘I)" aria-label="插入图片">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="2.2" y="2.8" width="11.6" height="10.4" rx="1.5"/>
+          <circle cx="5.7" cy="6.1" r="1.1"/>
+          <path d="M2.6 11.4l3-3 2.3 2.2 2.2-2.6 3.3 3.4"/>
+        </svg>
+      </button>
+      <span class="fsep"></span>
+      <button class="fbtn" id="md-ul" type="button" data-tip="无序列表 (- )" aria-label="无序列表">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M6 4.5h7.5M6 8h7.5M6 11.5h7.5M2.75 4.5h.01M2.75 8h.01M2.75 11.5h.01"/>
+        </svg>
+      </button>
+      <button class="fbtn" id="md-ol" type="button" data-tip="有序列表 (1. )" aria-label="有序列表">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M7.2 4.5h6.3M7.2 8h6.3M7.2 11.5h6.3"/>
+          <path d="M2.8 3.2h.9v3M2.8 6.2h1.8"/>
+          <path d="M4.6 12.6H2.8c0-.8 1.8-1.4 1.8-2.2 0-.6-.5-1-1.1-1-.5 0-.8.2-1 .5"/>
+        </svg>
+      </button>
+      <button class="fbtn" id="md-task" type="button" data-tip="任务列表 (- [ ] )" aria-label="任务列表">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="2.5" y="3" width="4.2" height="4.2" rx="0.9"/>
+          <path d="M3.6 5.1l.8.8 1.5-1.6M8.8 5.1h4.7"/>
+          <rect x="2.5" y="9" width="4.2" height="4.2" rx="0.9"/>
+          <path d="M8.8 11.1h4.7"/>
+        </svg>
+      </button>
+      <span class="fsep"></span>
+      <button class="fbtn" id="md-codeblock" type="button" data-tip="代码块 (```)" aria-label="代码块">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="2" y="2.5" width="12" height="11" rx="1.6"/>
+          <path d="M6.2 6.2 4.3 8l1.9 1.8M9.8 6.2 11.7 8l-1.9 1.8"/>
+        </svg>
+      </button>
+      <button class="fbtn" id="md-hr" type="button" data-tip="分隔线 (---)" aria-label="分隔线">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M2.5 8h11"/>
+          <path d="M4.5 4.2h7M4.5 11.8h7" stroke-opacity="0.38"/>
+        </svg>
+      </button>
+      <button class="fbtn" id="md-table" type="button" data-tip="插入表格 (⌥⌘T)" aria-label="插入表格">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="2.5" y="3" width="11" height="10" rx="1.5"/>
+          <path d="M2.5 6.3h11M2.5 9.7h11M6.2 3v10M9.8 3v10"/>
+        </svg>
+      </button>
+      <span id="md-table-tools" class="tgroup hidden">
+        <span class="fsep"></span>
+        <button class="fbtn fbtn-text" id="md-t-addrow" type="button" data-tip="在下方插入行">+行</button>
+        <button class="fbtn fbtn-text" id="md-t-addcol" type="button" data-tip="在右侧插入列">+列</button>
+        <button class="fbtn fbtn-text" id="md-t-delrow" type="button" data-tip="删除当前行">-行</button>
+        <button class="fbtn fbtn-text" id="md-t-delcol" type="button" data-tip="删除当前列">-列</button>
+        <button class="fbtn fbtn-text" id="md-t-deltable" type="button" data-tip="删除整个表格">删表</button>
+      </span>
+      <span class="fsep"></span>
+      <button class="fbtn" id="md-bg-btn" type="button" data-tip="编辑背景" aria-label="编辑背景">
+        <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M8 2.2a5.8 5.8 0 1 0 0 11.6c1 0 1.6-.6 1.6-1.35 0-.4-.16-.75-.4-1.02-.22-.26-.34-.55-.34-.88 0-.7.55-1.25 1.25-1.25h1.2c1.4 0 2.5-1.08 2.5-2.45C13.8 4.1 11.2 2.2 8 2.2Z"/>
+          <circle cx="5.2" cy="7.5" r="0.85" fill="currentColor" stroke="none"/>
+          <circle cx="7.4" cy="5.2" r="0.85" fill="currentColor" stroke="none"/>
+          <circle cx="10.4" cy="5.8" r="0.85" fill="currentColor" stroke="none"/>
+        </svg>
+        <i class="md-bg-dot" id="md-bg-dot"></i>
+      </button>
+      <span class="fsep"></span>
+      <button class="fbtn fbtn-pill" id="md-source" type="button" data-tip="源码模式 (⌥⌘M)" aria-label="切换源码模式" aria-pressed="false">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M5 4.8 2 8l3 3.2M11 4.8 14 8l-3 3.2M9.1 3.6 6.9 12.4"/>
+        </svg>
+        <span>源码</span>
+      </button>
+      <button class="fbtn fbtn-pill" id="md-split" type="button" data-tip="双栏对照：左源码 / 右预览 (⌥⌘P)" aria-label="切换双栏预览" aria-pressed="false">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="2" y="2.8" width="12" height="10.4" rx="1.6"/>
+          <path d="M8 2.8v10.4"/>
+        </svg>
+        <span>分栏</span>
+      </button>
+    </div>
+
+    <div class="tgroup" id="fmt-text">
+      <span class="style-wrap" data-tip="切换文档语法">
+        <span class="select-rail-label" aria-hidden="true">YML</span>
+        <select id="text-lang" class="fselect fmt-select" data-tip="切换文档语法" aria-label="文档语法">
+          <option value="yaml">YAML</option>
+          <option value="json">JSON</option>
+          <option value="jsonl">JSONL</option>
+          <option value="xml">XML</option>
+          <option value="sql">SQL</option>
+          <option value="txt">TXT</option>
+        </select>
+        <svg class="select-caret" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="m4.5 6 3.5 4 3.5-4"/>
+        </svg>
+      </span>
+      <span class="fsep"></span>
+      <button class="fbtn fbtn-pill" id="text-lint" type="button" data-tip="语法校验（点击跳转错误行）"><span class="lint-mark" aria-hidden="true">✓</span><span class="lint-text">校验</span><span class="lint-short" aria-hidden="true">✓</span></button>
+      <button class="fbtn fbtn-pill" id="text-format" type="button" data-tip="格式化文档 (⇧⌥F)" aria-label="格式化">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M2.5 3.5h11M5 6.5h8.5M5 9.5h6.5M2.5 12.5h11"/>
+        </svg>
+        <span>格式化</span>
+      </button>
+      <button class="fbtn fbtn-pill" id="text-minify" type="button" data-tip="压缩为单行" aria-label="压缩">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M2.5 8h11M5 3.5 8 6l3-2.5M5 12.5 8 10l3 2.5"/>
+        </svg>
+        <span>压缩</span>
+      </button>
+      <button class="fbtn fbtn-pill hidden" id="text-nested" type="button" data-tip="查看嵌套 JSON 字段" aria-haspopup="menu" aria-expanded="false">
+        <span class="nested-badge-glyph" aria-hidden="true">{}</span>
+        <span id="text-nested-label">嵌套</span>
+      </button>
+      <span class="fsep"></span>
+      <button class="fbtn" id="text-fold" type="button" data-tip="全部折叠" aria-label="全部折叠">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M5 4l3 3 3-3M5 12l3-3 3 3"/>
+        </svg>
+      </button>
+      <button class="fbtn" id="text-unfold" type="button" data-tip="全部展开" aria-label="全部展开">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M5 6l3-3 3 3M5 10l3 3 3-3"/>
+        </svg>
+      </button>
+      <span class="fsep"></span>
+      <button class="fbtn fbtn-pill" id="text-wrap" type="button" data-tip="自动折行" aria-pressed="true">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M2.5 4h11M2.5 8h8a2 2 0 0 1 0 4H8.2"/>
+          <path d="M9.7 10.5 8.2 12l1.5 1.5M2.5 12h3.2"/>
+        </svg>
+        <span>折行</span>
+      </button>
+      <button class="fbtn fbtn-pill" id="text-readonly" type="button" data-tip="只读查看模式（防止误改）" aria-pressed="false">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="3.5" y="7" width="9" height="6.5" rx="1.2"/>
+          <path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/>
+        </svg>
+        <span>只读</span>
+      </button>
+    </div>
+  </div>
+</div>
+
+<div id="bar">
+  <input id="namebox" spellcheck="false" autocomplete="off" aria-label="单元格引用">
+  <span id="fx-label">fx</span>
+  <div id="fx-actions" class="fx-actions hidden">
+    <button id="fx-cancel" type="button" data-tip="取消 (Esc)" aria-label="取消">
+      <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="m4.5 4.5 7 7M11.5 4.5l-7 7"/>
+      </svg>
+    </button>
+    <button id="fx-commit" type="button" data-tip="确认 (Enter)" aria-label="确认">
+      <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="m3.5 8.5 3 3 6-6.5"/>
+      </svg>
+    </button>
+  </div>
+  <input id="fx-input" spellcheck="false" autocomplete="off" placeholder="输入内容或公式..." aria-label="编辑栏">
+</div>
+
+<div id="workspace">
+  <aside id="outline-panel" class="outline-panel hidden">
+    <div class="outline-head">
+      <span>文档大纲</span>
+      <button id="outline-close" class="icon-btn-sm tip-right" type="button" data-tip="关闭大纲" aria-label="关闭大纲">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="m4.5 4.5 7 7M11.5 4.5l-7 7"/>
+        </svg>
+      </button>
+    </div>
+    <div id="outline-list" class="outline-list"></div>
+  </aside>
+  <div id="main" class="split-host">
+    <section id="pane-0" class="editor-pane active-pane" data-pane="0" data-kind="none">
+      <div class="pane-header hidden"></div>
+      <div class="pane-body"></div>
+      <nav id="tabs" class="pane-tabs"></nav>
+    </section>
+    <div id="split-resizer" class="split-resizer hidden" role="separator" aria-orientation="vertical" aria-label="调整分屏宽度"></div>
+    <section id="pane-1" class="editor-pane hidden" data-pane="1" data-kind="none">
+      <div class="pane-header hidden"></div>
+      <div class="pane-body"></div>
+      <nav id="tabs-1" class="pane-tabs"></nav>
+    </section>
+    <div id="split-drop-preview" class="split-drop-preview hidden">
+      <span class="split-drop-badge"></span>
+    </div>
+  </div>
+  <div id="find-bar"></div>
+</div>
+
+<footer id="status">
+  <span id="status-left"></span>
+  <button id="status-agg" class="status-agg hidden" type="button" data-tip="点击复制统计结果"></button>
+  <div id="zoom-ctrl">
+    <button id="zoom-out" type="button" data-tip="缩小 (⌘-)" aria-label="缩小">
+      <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M3.5 8h9"/>
+      </svg>
+    </button>
+    <button id="zoom-reset" type="button" data-tip="重置缩放 (⌘0)">100%</button>
+    <button id="zoom-in" type="button" data-tip="放大 (⌘=)" aria-label="放大">
+      <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M8 3.5v9M3.5 8h9"/>
+      </svg>
+    </button>
+  </div>
+</footer>
+
+<div id="toasts"></div>
+<div id="drop-overlay" class="drop-overlay hidden">
+  <div class="drop-card">
+    <div class="drop-icon">
+      <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
+        <path d="M14 2v6h6M12 18v-6M9.5 14.5 12 12l2.5 2.5"/>
+      </svg>
+    </div>
+    <div id="drop-title" class="drop-title">松开以打开文档</div>
+    <div id="drop-sub" class="drop-sub">支持 .xlsx、.csv、.docx、.md、.yaml、.json、.jsonl、.xml、.sql、.txt</div>
+  </div>
+</div>
+<div id="popover-root"></div>
+<div id="modal-root"></div>
+
 <script type="module" src="bundle.js"></script>
 </body>
 </html>

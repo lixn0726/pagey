@@ -20,7 +20,17 @@ import (
 	"goffice/internal/office"
 )
 
-const maxUploadBytes = 100 << 20 // 100 MB
+const (
+	maxUploadBytes   = 100 << 20 // 100 MB
+	maxSaveBodyBytes = 256 << 20 // 256 MB
+)
+
+// ClipboardImage holds raw image bytes read from the system pasteboard.
+type ClipboardImage struct {
+	Name string
+	Ext  string
+	Data []byte
+}
 
 // Hooks wires GUI-thread capabilities (native dialogs, quit) into the
 // server. In headless mode (no window) pass the zero value — the affected
@@ -30,10 +40,35 @@ type Hooks struct {
 	Dispatch func(func())
 	// OpenDialog shows a file-open panel; "" means cancelled.
 	OpenDialog func() (string, error)
+	// OpenImageDialog shows an image-picker panel; nil/empty means cancelled.
+	OpenImageDialog func() ([]string, error)
 	// SaveDialog shows a save-as panel seeded with a file name; "" means cancelled.
 	SaveDialog func(name string) (string, error)
+	// SetTitle updates the native window title.
+	SetTitle func(string)
 	// Quit terminates the app.
 	Quit func()
+	// DrainPendingOpens atomically returns and clears file paths queued by OS
+	// document-open events (e.g. Finder double-click on macOS).
+	DrainPendingOpens func() []string
+	// ReadClipboardImage reads image data from the system pasteboard if present.
+	ReadClipboardImage func() (*ClipboardImage, error)
+	// ReadClipboardImagePaths reads copied image file paths from the system pasteboard if present.
+	ReadClipboardImagePaths func() ([]string, error)
+	// ConvertImageToPNG converts an image file on disk to PNG bytes.
+	ConvertImageToPNG func(path string) ([]byte, error)
+	// ListSystemFonts returns installed font family names for the font picker.
+	ListSystemFonts func() []string
+	// ResolveFontFaces resolves local font files for a font family name.
+	ResolveFontFaces func(family string) []FontFace
+	// OpenSingleImageDialog shows a single-image picker panel; "" means cancelled.
+	OpenSingleImageDialog func() (string, error)
+	// SetWindowOpacity updates the native window opacity.
+	SetWindowOpacity func(opacity float64)
+	// SetWindowCornerRadius updates the native window corner radius in points.
+	SetWindowCornerRadius func(radius float64)
+	// RevealFile reveals path in the OS file manager (e.g. Finder on macOS).
+	RevealFile func(path string) error
 }
 
 type server struct {
@@ -42,16 +77,39 @@ type server struct {
 
 	headless bool
 	hooks    Hooks
+	prefs    *PrefsStore
 }
 
 // New returns an http.Handler serving /api/* plus the embedded frontend in
 // dist ("/" → index.html). initial is the already-built doc this instance
 // opens with (built by main from the launch flags); nil = welcome screen.
 func New(dist fs.FS, headless bool, initial *office.Doc, hooks Hooks) http.Handler {
-	s := &server{headless: headless, hooks: hooks, cur: initial}
+	return newWithPrefs(dist, headless, initial, hooks, defaultPrefsPath())
+}
+
+func newWithPrefs(dist fs.FS, headless bool, initial *office.Doc, hooks Hooks, prefsPath string) http.Handler {
+	prefs := newPrefsStore(prefsPath)
+	if initial != nil && initial.Path != "" {
+		prefs.AddRecent(initial)
+	}
+	s := &server{headless: headless, hooks: hooks, cur: initial, prefs: prefs}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/state", s.handleState)
+	mux.HandleFunc("GET /api/pending-opens", s.handlePendingOpens)
+	mux.HandleFunc("GET /api/prefs", s.handlePrefsGet)
+	mux.HandleFunc("POST /api/prefs", s.handlePrefsUpdate)
+	mux.HandleFunc("GET /api/fonts", s.handleFontsList)
+	mux.HandleFunc("GET /api/font-css", s.handleFontCSS)
+	mux.HandleFunc("GET /api/font-file", s.handleFontFile)
+	mux.HandleFunc("GET /api/bg-image", s.handleBgImageGet)
+	mux.HandleFunc("POST /api/bg-image", s.handleBgImageUpload)
+	mux.HandleFunc("POST /api/bg-image-pick", s.handleBgImagePick)
+	mux.HandleFunc("DELETE /api/bg-image", s.handleBgImageDelete)
+	mux.HandleFunc("POST /api/recent/remove", s.handleRecentRemove)
+	mux.HandleFunc("POST /api/rename", s.handleRename)
+	mux.HandleFunc("POST /api/reveal", s.handleReveal)
+	mux.HandleFunc("POST /api/title", s.handleTitle)
 	mux.HandleFunc("POST /api/dialog-open", s.handleDialogOpen)
 	mux.HandleFunc("POST /api/spawn", s.handleSpawn)
 	mux.HandleFunc("POST /api/import-temp", s.handleImportTemp)
@@ -60,10 +118,16 @@ func New(dist fs.FS, headless bool, initial *office.Doc, hooks Hooks) http.Handl
 	mux.HandleFunc("POST /api/dialog-save-as", s.handleDialogSaveAs)
 	mux.HandleFunc("POST /api/save", s.handleSave)
 	mux.HandleFunc("POST /api/save-to", s.handleSaveTo)
+	mux.HandleFunc("GET /api/md-image", s.handleMdImageGet)
+	mux.HandleFunc("POST /api/md-image", s.handleMdImageUpload)
+	mux.HandleFunc("POST /api/md-paste", s.handleMdPaste)
+	mux.HandleFunc("POST /api/md-image-pick", s.handleMdImagePick)
 	mux.HandleFunc("GET /api/clipboard", s.handleClipboardGet)
 	mux.HandleFunc("POST /api/clipboard", s.handleClipboardSet)
 	mux.HandleFunc("POST /api/quit", s.handleQuit)
-	mux.Handle("/", http.FileServerFS(dist))
+	if dist != nil {
+		mux.Handle("/", http.FileServerFS(dist))
+	}
 
 	return mux
 }
@@ -84,6 +148,15 @@ func writeErr(w http.ResponseWriter, code int, err error) {
 
 func writeErrMsg(w http.ResponseWriter, code int, msg string) {
 	writeJSON(w, code, map[string]any{"error": msg})
+}
+
+func writeBodyReadErr(w http.ResponseWriter, err error, tooLargeMsg string) {
+	var mbe *http.MaxBytesError
+	if errors.As(err, &mbe) {
+		writeErrMsg(w, http.StatusRequestEntityTooLarge, tooLargeMsg)
+		return
+	}
+	writeErr(w, http.StatusBadRequest, err)
 }
 
 func (s *server) setCur(doc *office.Doc) {
@@ -117,10 +190,212 @@ func (s *server) openPath(w http.ResponseWriter, path string) {
 		return
 	}
 	s.setCur(doc)
+	s.prefs.AddRecent(doc)
 	writeJSON(w, http.StatusOK, doc)
 }
 
 // --- handlers ---
+
+// GET /api/prefs → Prefs
+func (s *server) handlePrefsGet(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.prefs.Get())
+}
+
+// POST /api/prefs {theme?, zoom?, toolbarPos?, mdBg?, mdWidth?, uiStyle?, uiFont?, monoFont?, bgOpacity?, bgImageOpacity?} → Prefs
+func (s *server) handlePrefsUpdate(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Theme          *string  `json:"theme"`
+		Zoom           *int     `json:"zoom"`
+		ToolbarPos     *string  `json:"toolbarPos"`
+		MdBg           *string  `json:"mdBg"`
+		MdWidth        *int     `json:"mdWidth"`
+		UiStyle        *string  `json:"uiStyle"`
+		UiFont         *string  `json:"uiFont"`
+		MonoFont       *string  `json:"monoFont"`
+		BgOpacity      *float64 `json:"bgOpacity"`
+		BgImageOpacity *float64 `json:"bgImageOpacity"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	updated := s.prefs.UpdatePatch(PrefsPatch{
+		Theme:          body.Theme,
+		Zoom:           body.Zoom,
+		ToolbarPos:     body.ToolbarPos,
+		MdBg:           body.MdBg,
+		MdWidth:        body.MdWidth,
+		UiStyle:        body.UiStyle,
+		UiFont:         body.UiFont,
+		MonoFont:       body.MonoFont,
+		BgOpacity:      body.BgOpacity,
+		BgImageOpacity: body.BgImageOpacity,
+	})
+	if body.BgOpacity != nil && !s.headless && s.hooks.SetWindowOpacity != nil {
+		op := effectiveBgOpacity(updated.BgOpacity)
+		if s.hooks.Dispatch != nil {
+			s.hooks.Dispatch(func() { s.hooks.SetWindowOpacity(op) })
+		} else {
+			s.hooks.SetWindowOpacity(op)
+		}
+	}
+	if body.UiStyle != nil && !s.headless && s.hooks.SetWindowCornerRadius != nil {
+		radius := WindowCornerRadiusForStyle(updated.UiStyle)
+		if s.hooks.Dispatch != nil {
+			s.hooks.Dispatch(func() { s.hooks.SetWindowCornerRadius(radius) })
+		} else {
+			s.hooks.SetWindowCornerRadius(radius)
+		}
+	}
+	writeJSON(w, http.StatusOK, updated)
+}
+
+// POST /api/recent/remove {path?, all?} → Prefs
+func (s *server) handleRecentRemove(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Path string `json:"path"`
+		All  bool   `json:"all"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, s.prefs.RemoveRecent(body.Path, body.All))
+}
+
+func isValidRenameTarget(name string) bool {
+	if name == "" || name == "." || name == ".." {
+		return false
+	}
+	return !strings.ContainsAny(name, "/\\\x00")
+}
+
+// POST /api/rename {path, newName} → {path, name}
+func (s *server) handleRename(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Path    string `json:"path"`
+		NewName string `json:"newName"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	oldPath := strings.TrimSpace(body.Path)
+	newName := strings.TrimSpace(body.NewName)
+	if oldPath == "" || !isValidRenameTarget(newName) {
+		writeErrMsg(w, http.StatusBadRequest, "文件名无效")
+		return
+	}
+	info, err := os.Stat(oldPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			writeErrMsg(w, http.StatusNotFound, "文件不存在")
+			return
+		}
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if info.IsDir() {
+		writeErrMsg(w, http.StatusBadRequest, "不能重命名目录")
+		return
+	}
+	newPath := filepath.Join(filepath.Dir(oldPath), newName)
+	if newPath == oldPath {
+		writeJSON(w, http.StatusOK, map[string]string{
+			"path": oldPath,
+			"name": filepath.Base(oldPath),
+		})
+		return
+	}
+	if !strings.EqualFold(oldPath, newPath) {
+		if _, err := os.Stat(newPath); err == nil {
+			writeErrMsg(w, http.StatusConflict, "目标文件名已存在")
+			return
+		} else if !os.IsNotExist(err) {
+			writeErr(w, http.StatusInternalServerError, err)
+			return
+		}
+	}
+	if err := os.Rename(oldPath, newPath); err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	s.mu.Lock()
+	if s.cur != nil && s.cur.Path == oldPath {
+		updated := *s.cur
+		updated.Path = newPath
+		updated.Name = newName
+		s.cur = &updated
+	}
+	s.mu.Unlock()
+	s.prefs.RenameRecent(oldPath, newPath, newName)
+	writeJSON(w, http.StatusOK, map[string]string{
+		"path": newPath,
+		"name": newName,
+	})
+}
+
+// POST /api/reveal {"path"} → {}
+func (s *server) handleReveal(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Path string `json:"path"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	path := strings.TrimSpace(body.Path)
+	if path == "" {
+		writeErrMsg(w, http.StatusBadRequest, "missing path")
+		return
+	}
+	if !filepath.IsAbs(path) {
+		writeErrMsg(w, http.StatusBadRequest, "path must be absolute")
+		return
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			writeErrMsg(w, http.StatusNotFound, "文件不存在")
+			return
+		}
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if info.IsDir() {
+		writeErrMsg(w, http.StatusBadRequest, "path is a directory")
+		return
+	}
+	if s.hooks.RevealFile == nil {
+		writeErrMsg(w, http.StatusBadRequest, "no window")
+		return
+	}
+	if err := s.hooks.RevealFile(path); err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{})
+}
+
+// POST /api/title {"title"} → {}
+func (s *server) handleTitle(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Title string `json:"title"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if !s.headless && s.hooks.SetTitle != nil {
+		title := body.Title
+		if s.hooks.Dispatch != nil {
+			s.hooks.Dispatch(func() { s.hooks.SetTitle(title) })
+		} else {
+			s.hooks.SetTitle(title)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{})
+}
 
 // GET /api/state → Doc | {"doc":null}
 func (s *server) handleState(w http.ResponseWriter, r *http.Request) {
@@ -132,6 +407,18 @@ func (s *server) handleState(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, doc)
+}
+
+// GET /api/pending-opens → {"paths":[...]}
+func (s *server) handlePendingOpens(w http.ResponseWriter, r *http.Request) {
+	var paths []string
+	if s.hooks.DrainPendingOpens != nil {
+		paths = s.hooks.DrainPendingOpens()
+	}
+	if paths == nil {
+		paths = []string{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"paths": paths})
 }
 
 // POST /api/dialog-open {pickOnly?} → Doc | {"path"} | {"cancelled":true}
@@ -172,7 +459,7 @@ func (s *server) handleDialogOpen(w http.ResponseWriter, r *http.Request) {
 	s.openPath(w, path)
 }
 
-// POST /api/spawn {path?, import?, blank?} → {} — launches a NEW app
+// POST /api/spawn {path?, import?, blank?, kind?} → {} — launches a NEW app
 // instance/window (multi-window = multi-process). Headless mode can't
 // spawn; returns {"url":"/"} so the frontend can window.open instead.
 func (s *server) handleSpawn(w http.ResponseWriter, r *http.Request) {
@@ -180,6 +467,7 @@ func (s *server) handleSpawn(w http.ResponseWriter, r *http.Request) {
 		Path   string `json:"path"`
 		Import bool   `json:"import"`
 		Blank  bool   `json:"blank"`
+		Kind   string `json:"kind"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
@@ -189,20 +477,32 @@ func (s *server) handleSpawn(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"url": "/"})
 		return
 	}
-	var argv []string
-	switch {
-	case body.Blank:
-		argv = []string{"--new"}
-	case body.Import && body.Path != "":
-		argv = []string{"--import", body.Path}
-	case body.Path != "":
-		argv = []string{body.Path}
-	}
+	argv := spawnArgv(body.Path, body.Import, body.Blank, body.Kind)
 	if err := spawnSelf(argv); err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{})
+}
+
+func spawnArgv(path string, isImport, blank bool, kind string) []string {
+	switch {
+	case blank:
+		switch kind {
+		case office.KindDOCX:
+			return []string{"--new-docx"}
+		case office.KindMD:
+			return []string{"--new-md"}
+		default:
+			return []string{"--new"}
+		}
+	case isImport && path != "":
+		return []string{"--import", path}
+	case path != "":
+		return []string{path}
+	default:
+		return nil
+	}
 }
 
 // POST /api/import-temp?name=x → {"path"} — writes dropped-file bytes to a
@@ -214,27 +514,39 @@ func (s *server) handleImportTemp(w http.ResponseWriter, r *http.Request) {
 		writeErrMsg(w, http.StatusBadRequest, "missing name query param")
 		return
 	}
-	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxUploadBytes))
-	if err != nil {
-		var mbe *http.MaxBytesError
-		if errors.As(err, &mbe) {
-			writeErrMsg(w, http.StatusRequestEntityTooLarge, "file exceeds 100MB limit")
-			return
-		}
-		writeErr(w, http.StatusBadRequest, err)
-		return
-	}
 	dir := filepath.Join(os.TempDir(), "goffice-import")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	path := filepath.Join(dir, fmt.Sprintf("%d-%s", os.Getpid(), sanitize(name)))
-	if err := os.WriteFile(path, data, 0o644); err != nil {
+	tmp, err := os.CreateTemp(dir, importTempPattern(name))
+	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"path": path})
+	tmpPath := tmp.Name()
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+	}
+
+	n, err := io.Copy(tmp, http.MaxBytesReader(w, r.Body, maxUploadBytes))
+	if err != nil {
+		cleanup()
+		writeBodyReadErr(w, err, "file exceeds 100MB limit")
+		return
+	}
+	if n == 0 {
+		cleanup()
+		writeErrMsg(w, http.StatusBadRequest, "empty upload")
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"path": tmpPath})
 }
 
 // POST /api/open {"path"} → Doc
@@ -258,12 +570,7 @@ func (s *server) handleOpenBytes(w http.ResponseWriter, r *http.Request) {
 	}
 	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxUploadBytes))
 	if err != nil {
-		var mbe *http.MaxBytesError
-		if errors.As(err, &mbe) {
-			writeErrMsg(w, http.StatusRequestEntityTooLarge, "file exceeds 100MB limit")
-			return
-		}
-		writeErr(w, http.StatusBadRequest, err)
+		writeBodyReadErr(w, err, "file exceeds 100MB limit")
 		return
 	}
 	doc, err := office.LoadBytes(name, data)
@@ -294,11 +601,24 @@ func (s *server) handleDialogSaveAs(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"path": path})
 }
 
-// POST /api/save (body = Doc) → {} | {"needPath":true}
+func (s *server) finishSave(w http.ResponseWriter, doc *office.Doc, path string, imageRewrites map[string]string) {
+	doc.Path = path
+	doc.Name = filepath.Base(path)
+	s.setCur(doc)
+	s.prefs.AddRecent(doc)
+	resp := map[string]any{"name": doc.Name, "path": doc.Path}
+	if len(imageRewrites) > 0 {
+		resp["imageRewrites"] = imageRewrites
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// POST /api/save (body = Doc) → {"name","path","imageRewrites"?} | {"needPath":true}
 func (s *server) handleSave(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxSaveBodyBytes)
 	var doc office.Doc
 	if err := json.NewDecoder(r.Body).Decode(&doc); err != nil {
-		writeErr(w, http.StatusBadRequest, err)
+		writeBodyReadErr(w, err, "request body exceeds 256MB limit")
 		return
 	}
 	path := doc.Path
@@ -313,23 +633,32 @@ func (s *server) handleSave(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"needPath": true})
 		return
 	}
+	var rewrites map[string]string
+	if doc.Kind == office.KindMD {
+		rewritten, rw, err := migrateStagedMdImages(doc.Markdown, path)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err)
+			return
+		}
+		doc.Markdown = rewritten
+		rewrites = rw
+	}
 	if err := office.Save(&doc, path); err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	doc.Path = path
-	s.setCur(&doc)
-	writeJSON(w, http.StatusOK, map[string]any{})
+	s.finishSave(w, &doc, path, rewrites)
 }
 
-// POST /api/save-to {"path","doc"} → {}
+// POST /api/save-to {"path","doc"} → {"name","path","imageRewrites"?}
 func (s *server) handleSaveTo(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxSaveBodyBytes)
 	var body struct {
 		Path string     `json:"path"`
 		Doc  office.Doc `json:"doc"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeErr(w, http.StatusBadRequest, err)
+		writeBodyReadErr(w, err, "request body exceeds 256MB limit")
 		return
 	}
 	if body.Path == "" {
@@ -340,23 +669,62 @@ func (s *server) handleSaveTo(w http.ResponseWriter, r *http.Request) {
 		writeErrMsg(w, http.StatusBadRequest, "path must be absolute")
 		return
 	}
+	var rewrites map[string]string
+	if body.Doc.Kind == office.KindMD {
+		rewritten, rw, err := migrateStagedMdImages(body.Doc.Markdown, body.Path)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err)
+			return
+		}
+		body.Doc.Markdown = rewritten
+		rewrites = rw
+	}
 	if err := office.Save(&body.Doc, body.Path); err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	body.Doc.Path = body.Path
-	s.setCur(&body.Doc)
-	writeJSON(w, http.StatusOK, map[string]any{})
+	s.finishSave(w, &body.Doc, body.Path, rewrites)
+}
+
+// utf8CmdEnv returns a copy of base environment variables with locale forced to
+// UTF-8 so macOS pbcopy/pbpaste preserve non-ASCII text even when Pagey.app is
+// launched from Finder/Dock (where LANG/LC_CTYPE are unset or POSIX/C).
+func utf8CmdEnv(base []string) []string {
+	out := make([]string, 0, len(base)+2)
+	for _, kv := range base {
+		if strings.HasPrefix(kv, "LC_ALL=") || strings.HasPrefix(kv, "LC_CTYPE=") || strings.HasPrefix(kv, "LANG=") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return append(out, "LANG=en_US.UTF-8", "LC_CTYPE=UTF-8")
+}
+
+func readSystemClipboardText() (string, error) {
+	cmd := exec.Command("pbpaste")
+	cmd.Env = utf8CmdEnv(os.Environ())
+	out, err := cmd.Output()
+	if err != nil {
+		return "", err
+	}
+	return string(out), nil
+}
+
+func writeSystemClipboardText(text string) error {
+	cmd := exec.Command("pbcopy")
+	cmd.Env = utf8CmdEnv(os.Environ())
+	cmd.Stdin = strings.NewReader(text)
+	return cmd.Run()
 }
 
 // GET /api/clipboard → {"text"} via pbpaste
 func (s *server) handleClipboardGet(w http.ResponseWriter, r *http.Request) {
-	out, err := exec.Command("pbpaste").Output()
+	text, err := readSystemClipboardText()
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"text": string(out)})
+	writeJSON(w, http.StatusOK, map[string]any{"text": text})
 }
 
 // POST /api/clipboard {"text"} → {} via pbcopy
@@ -368,9 +736,7 @@ func (s *server) handleClipboardSet(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	cmd := exec.Command("pbcopy")
-	cmd.Stdin = strings.NewReader(body.Text)
-	if err := cmd.Run(); err != nil {
+	if err := writeSystemClipboardText(body.Text); err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
@@ -409,7 +775,12 @@ func spawnSelf(argv []string) error {
 	}
 	cmd := exec.Command(exe, argv...)
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
-	return cmd.Start()
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	// Reap the non-bundle child asynchronously so exited windows don't leave zombies.
+	go func() { _ = cmd.Wait() }()
+	return nil
 }
 
 // enclosingBundle walks up from exe (…/GOffice.app/Contents/MacOS/goffice)
@@ -430,11 +801,22 @@ func enclosingBundle(exe string) string {
 	return ""
 }
 
+func importTempPattern(name string) string {
+	base := sanitize(name)
+	rawExt := filepath.Ext(base)
+	ext := strings.ReplaceAll(rawExt, "*", "_")
+	stem := strings.ReplaceAll(strings.TrimSuffix(base, rawExt), "*", "_")
+	if stem == "" {
+		stem = "file"
+	}
+	return fmt.Sprintf("%d-%s-*%s", os.Getpid(), stem, ext)
+}
+
 // sanitize reduces a client-supplied file name to its base element so the
 // temp path can't escape the import dir.
 func sanitize(name string) string {
 	base := filepath.Base(name)
-	if base == "." || base == "/" || base == `\` {
+	if base == "." || base == ".." || base == "/" || base == `\` {
 		return "file"
 	}
 	return base
