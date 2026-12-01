@@ -141,6 +141,7 @@ export interface TextHandle extends FindTarget {
   findJsonNodeAt(pos?: number): JsonNodeHit | null;
   posAtCoords(coords: { x: number; y: number }): number | null;
   replaceRange(from: number, to: number, insert: string): void;
+  appendText(snippet: string): { undo: () => void } | null;
   scrollToOffset(pos: number): void;
   scrollToLine(line: number): void;
   scrollToBlock(line: number): void;
@@ -845,6 +846,35 @@ export function mountTextEditor(
         changes: { from: clampedFrom, to: clampedTo, insert },
         effects: EditorView.scrollIntoView(clampedFrom, { y: "center" }),
       });
+    },
+
+    appendText(snippet: string): { undo: () => void } | null {
+      if (destroyed || currentReadOnly) return null;
+      const cur = view.state.doc.toString();
+      const docLen = view.state.doc.length;
+      const next =
+        cur.trim().length === 0
+          ? snippet
+          : `${cur.replace(/[ \t\r\n]+$/, "")}\n\n${snippet}`;
+      let from = 0;
+      const minLen = Math.min(cur.length, next.length);
+      while (from < minLen && cur.charCodeAt(from) === next.charCodeAt(from)) {
+        from++;
+      }
+      view.dispatch({
+        changes: { from, to: docLen, insert: next.slice(from) },
+        effects: EditorView.scrollIntoView(next.length),
+      });
+      return {
+        undo: () => {
+          if (destroyed || currentReadOnly) return;
+          if (view.state.doc.toString() === next) {
+            view.dispatch({
+              changes: { from, to: next.length, insert: cur.slice(from) },
+            });
+          }
+        },
+      };
     },
 
     scrollToOffset(pos: number): void {

@@ -1,13 +1,32 @@
-import type { RecentFolder, RecentItem, WebDocGroup, WebDocItem } from "./api";
+import type {
+  RecentDocGroup,
+  RecentFolder,
+  RecentFolderGroup,
+  RecentItem,
+  WebDocGroup,
+  WebDocItem,
+  WebGroupColor,
+} from "./api";
 import { DOC_FORMATS, HERO_FORMAT_ORDER, getDocFormat } from "./docFormats";
+import {
+  GROUP_FILTER_ALL,
+  GROUP_FILTER_UNGROUPED,
+  createGroupStrip,
+  filterItemsByGroup,
+  resolveEffectiveGroupFilter,
+} from "./groupStrip";
 import { badgeKind, formatDir, formatRelativeTime, iconForBadgeKind } from "./recent";
 import { ICONS, openMenu, type MenuItem } from "./ui";
 import { WEB_PROVIDERS, displayWebDocTitle, formatWebUrlHost } from "./webDocs";
+
+export type WelcomeGroupScope = "files" | "folders" | "web";
 
 export interface WelcomeOpts {
   recent: RecentItem[];
   recentFolders: RecentFolder[];
   webDocs?: WebDocItem[];
+  docGroups?: RecentDocGroup[];
+  folderGroups?: RecentFolderGroup[];
   webGroups?: WebDocGroup[];
   onOpen: () => void;
   onOpenFolder: () => void;
@@ -28,6 +47,12 @@ export interface WelcomeOpts {
   onClearRecent: () => void;
   onClearRecentFolders: () => void;
   onClearWebHistory?: () => void;
+  onSetRecentGroup?: (path: string, groupId: string) => void;
+  onSetRecentFolderGroup?: (path: string, groupId: string) => void;
+  onCreateGroup?: (scope: WelcomeGroupScope) => void;
+  onRenameGroup?: (scope: WelcomeGroupScope, groupId: string) => void;
+  onRecolorGroup?: (scope: WelcomeGroupScope, groupId: string, color: WebGroupColor) => void;
+  onDeleteGroup?: (scope: WelcomeGroupScope, groupId: string) => void;
 }
 
 const PAGEY_ASCII_LINES = [
@@ -107,6 +132,7 @@ const WELCOME_STAR_SLOTS: readonly StarSlot[] = [
 ];
 
 const starfieldCleanups = new WeakMap<HTMLElement, () => void>();
+const groupStripCleanups = new WeakMap<HTMLElement, () => void>();
 
 const DROP_ICON = `<svg viewBox="0 0 20 20" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
   <path d="M3.5 13v2.5a1.5 1.5 0 0 0 1.5 1.5h10a1.5 1.5 0 0 0 1.5-1.5V13"/>
@@ -182,12 +208,46 @@ function buildDropZone(): HTMLElement {
 }
 
 let activeWelcomeRecentTab: "files" | "folders" | "web" | null = null;
+const activeWelcomeGroupByTab: { files: string; folders: string; web: string } = {
+  files: GROUP_FILTER_ALL,
+  folders: GROUP_FILTER_ALL,
+  web: GROUP_FILTER_ALL,
+};
+
+function buildDocGroupSubmenuItems(
+  currentGroupId: string | undefined,
+  groups: WebDocGroup[],
+  onPick: (groupId: string) => void,
+  onCreateGroup?: () => void
+): MenuItem[] {
+  const sortedGroups = [...groups].sort(
+    (a, b) => (a.order ?? 0) - (b.order ?? 0) || (a.createdAt ?? 0) - (b.createdAt ?? 0)
+  );
+  const items: MenuItem[] = sortedGroups.map((g) => ({
+    label: g.name,
+    checked: currentGroupId === g.id,
+    onSelect: () => onPick(g.id),
+  }));
+  if (currentGroupId) {
+    if (items.length > 0) items.push({ type: "sep" });
+    items.push({ label: "移出分组", onSelect: () => onPick("") });
+  }
+  if (onCreateGroup) {
+    if (items.length > 0) items.push({ type: "sep" });
+    items.push({ label: "新建分组…", icon: ICONS.plus, onSelect: onCreateGroup });
+  }
+  if (items.length === 0) {
+    items.push({ label: "暂无分组", disabled: true });
+  }
+  return items;
+}
 
 function buildWelcomeRecentRowBase(cfg: {
   iconClass: string;
   iconSvg: string;
   name: string;
   path: string;
+  group?: WebDocGroup;
   openedAt: number;
   badgeClass: string;
   badgeText: string;
@@ -199,6 +259,12 @@ function buildWelcomeRecentRowBase(cfg: {
   onReveal?: () => void;
   onCopyPath?: () => void;
   onRemove: () => void;
+  groupAction?: {
+    groups: WebDocGroup[];
+    currentGroupId?: string;
+    onPick: (groupId: string) => void;
+    onCreateGroup?: () => void;
+  };
 }): HTMLElement {
   const row = makeEl("div", "w-recent-item");
   row.setAttribute("role", "button");
@@ -217,11 +283,54 @@ function buildWelcomeRecentRowBase(cfg: {
   const pathEl = makeEl("div", "w-recent-path", formatDir(cfg.path));
   pathEl.title = cfg.path;
 
-  info.append(nameRow, pathEl);
+  if (cfg.group) {
+    const subRow = makeEl("div", "w-recent-sub-row");
+    subRow.style.display = "flex";
+    subRow.style.alignItems = "center";
+    subRow.style.gap = "6px";
+    subRow.style.minWidth = "0";
+
+    const gBadge = makeEl("span", "web-doc-group-badge");
+    gBadge.style.flex = "none";
+    const gDot = makeEl("span", "web-group-dot");
+    if (cfg.group.color) gDot.classList.add(`wd-dot-${cfg.group.color}`);
+    const gName = makeEl("span", "", cfg.group.name);
+    gBadge.append(gDot, gName);
+
+    subRow.append(gBadge, pathEl);
+    info.append(nameRow, subRow);
+  } else {
+    info.append(nameRow, pathEl);
+  }
 
   const trailing = makeEl("div", "w-recent-trailing");
   const timeEl = makeEl("span", "w-recent-time", formatRelativeTime(cfg.openedAt));
   const actionsEl = makeEl("div", "w-recent-actions");
+
+  if (cfg.groupAction) {
+    const groupAction = cfg.groupAction;
+    const groupBtn = makeEl("button", "w-recent-reveal");
+    groupBtn.type = "button";
+    groupBtn.title = "设置分组";
+    groupBtn.setAttribute("aria-label", "设置分组");
+    groupBtn.innerHTML = ICONS.tag;
+    groupBtn.onclick = (e) => {
+      e.stopPropagation();
+      openMenu(
+        groupBtn,
+        buildDocGroupSubmenuItems(
+          groupAction.currentGroupId,
+          groupAction.groups,
+          groupAction.onPick,
+          groupAction.onCreateGroup
+        )
+      );
+    };
+    groupBtn.onkeydown = (e) => {
+      if (e.key === "Enter" || e.key === " ") e.stopPropagation();
+    };
+    actionsEl.appendChild(groupBtn);
+  }
 
   if (cfg.onReveal) {
     const revealBtn = makeEl("button", "w-recent-reveal");
@@ -282,6 +391,19 @@ function buildWelcomeRecentRowBase(cfg: {
         onSelect: () => cfg.onCopyPath?.(),
       });
     }
+    if (cfg.groupAction) {
+      const groupAction = cfg.groupAction;
+      menuItems.push({
+        label: "归类到分组",
+        icon: ICONS.tag,
+        children: buildDocGroupSubmenuItems(
+          groupAction.currentGroupId,
+          groupAction.groups,
+          groupAction.onPick,
+          groupAction.onCreateGroup
+        ),
+      });
+    }
     menuItems.push(
       { type: "sep" },
       {
@@ -298,13 +420,20 @@ function buildWelcomeRecentRowBase(cfg: {
   return row;
 }
 
-function buildRecentRow(item: RecentItem, opts: WelcomeOpts): HTMLElement {
+function buildRecentRow(
+  item: RecentItem,
+  opts: WelcomeOpts,
+  docGroupById: Map<string, RecentDocGroup>
+): HTMLElement {
   const kind = badgeKind(item.kind, item.name);
+  const group = item.groupId ? docGroupById.get(item.groupId) : undefined;
+  const docGroups = opts.docGroups ?? [];
   return buildWelcomeRecentRowBase({
     iconClass: kind,
     iconSvg: iconForBadgeKind(kind),
     name: item.name,
     path: item.path,
+    group,
     openedAt: item.openedAt,
     badgeClass: kind,
     badgeText: kind.toUpperCase(),
@@ -316,15 +445,30 @@ function buildRecentRow(item: RecentItem, opts: WelcomeOpts): HTMLElement {
     onReveal: opts.onRevealRecent ? () => opts.onRevealRecent?.(item.path) : undefined,
     onCopyPath: opts.onCopyRecentPath ? () => opts.onCopyRecentPath?.(item.path) : undefined,
     onRemove: () => opts.onRemoveRecent(item.path),
+    groupAction: opts.onSetRecentGroup
+      ? {
+          groups: docGroups,
+          currentGroupId: item.groupId,
+          onPick: (groupId) => opts.onSetRecentGroup?.(item.path, groupId),
+          onCreateGroup: opts.onCreateGroup ? () => opts.onCreateGroup?.("files") : undefined,
+        }
+      : undefined,
   });
 }
 
-function buildRecentFolderRow(item: RecentFolder, opts: WelcomeOpts): HTMLElement {
+function buildRecentFolderRow(
+  item: RecentFolder,
+  opts: WelcomeOpts,
+  folderGroupById: Map<string, RecentFolderGroup>
+): HTMLElement {
+  const group = item.groupId ? folderGroupById.get(item.groupId) : undefined;
+  const folderGroups = opts.folderGroups ?? [];
   return buildWelcomeRecentRowBase({
     iconClass: "folder",
     iconSvg: ICONS.folder,
     name: item.name,
     path: item.path,
+    group,
     openedAt: item.openedAt,
     badgeClass: "folder",
     badgeText: "FOLDER",
@@ -338,6 +482,14 @@ function buildRecentFolderRow(item: RecentFolder, opts: WelcomeOpts): HTMLElemen
       : undefined,
     onCopyPath: opts.onCopyRecentPath ? () => opts.onCopyRecentPath?.(item.path) : undefined,
     onRemove: () => opts.onRemoveRecentFolder(item.path),
+    groupAction: opts.onSetRecentFolderGroup
+      ? {
+          groups: folderGroups,
+          currentGroupId: item.groupId,
+          onPick: (groupId) => opts.onSetRecentFolderGroup?.(item.path, groupId),
+          onCreateGroup: opts.onCreateGroup ? () => opts.onCreateGroup?.("folders") : undefined,
+        }
+      : undefined,
   });
 }
 
@@ -483,16 +635,52 @@ function buildWebDocRow(
   return row;
 }
 
-function buildRecentPanel(opts: WelcomeOpts): HTMLElement {
+function buildGroupEmptyState(
+  tab: "files" | "folders" | "web",
+  groupName: string,
+  onReset: () => void
+): HTMLElement {
+  const empty = makeEl("div", "w-recent-empty");
+  const emptyIcon = makeEl("span", "w-recent-empty-icon");
+  emptyIcon.innerHTML =
+    tab === "files" ? ICONS.clock : tab === "folders" ? ICONS.folder : ICONS.globe;
+  const emptyTitle = makeEl(
+    "div",
+    "w-recent-empty-title",
+    `${groupName} 分组下暂无${tab === "files" ? "历史文件" : tab === "folders" ? "历史文件夹" : "网页记录"}`
+  );
+  const emptySub = makeEl(
+    "div",
+    "w-recent-empty-sub",
+    tab === "files"
+      ? "可在文件行点击标签图标或右键归类到此分组"
+      : tab === "folders"
+        ? "可在文件夹行点击标签图标或右键归类到此分组"
+        : "可在网页记录中编辑归类到此分组"
+  );
+  const resetBtn = makeEl("button", "w-recent-empty-btn", "查看全部");
+  resetBtn.type = "button";
+  resetBtn.onclick = onReset;
+  empty.append(emptyIcon, emptyTitle, emptySub, resetBtn);
+  return empty;
+}
+
+function buildRecentPanel(opts: WelcomeOpts, containerForCleanup: HTMLElement): HTMLElement {
   const recent = makeEl("section", "w-recent");
   recent.setAttribute("aria-label", "历史记录");
 
   const panel = makeEl("div", "w-recent-panel");
   const webDocs = opts.webDocs ?? [];
+  const docGroups = opts.docGroups ?? [];
+  const folderGroups = opts.folderGroups ?? [];
   const webGroups = opts.webGroups ?? [];
-  const groupById = new Map(webGroups.map((g) => [g.id, g]));
+  const docGroupById = new Map(docGroups.map((g) => [g.id, g]));
+  const folderGroupById = new Map(folderGroups.map((g) => [g.id, g]));
+  const webGroupById = new Map(webGroups.map((g) => [g.id, g]));
 
   const renderPanel = (): void => {
+    groupStripCleanups.get(containerForCleanup)?.();
+    groupStripCleanups.delete(containerForCleanup);
     panel.innerHTML = "";
     const tab =
       activeWelcomeRecentTab ??
@@ -556,14 +744,49 @@ function buildRecentPanel(opts: WelcomeOpts): HTMLElement {
 
     panel.appendChild(head);
 
+    const rawItems =
+      tab === "files" ? opts.recent : tab === "folders" ? opts.recentFolders : webDocs;
+    const activeGroups =
+      tab === "files" ? docGroups : tab === "folders" ? folderGroups : webGroups;
+    const activeGroupById =
+      tab === "files" ? docGroupById : tab === "folders" ? folderGroupById : webGroupById;
+    const effectiveGroup = resolveEffectiveGroupFilter(
+      activeWelcomeGroupByTab[tab],
+      activeGroups
+    );
+    activeWelcomeGroupByTab[tab] = effectiveGroup;
+
+    if (rawItems.length > 0 || activeGroups.length > 0) {
+      const strip = createGroupStrip({
+        groups: activeGroups,
+        items: rawItems,
+        selectedGroupId: effectiveGroup,
+        onSelect: (gid) => {
+          activeWelcomeGroupByTab[tab] = gid;
+          renderPanel();
+        },
+        onCreateGroup: opts.onCreateGroup ? () => opts.onCreateGroup?.(tab) : undefined,
+        onRenameGroup: opts.onRenameGroup
+          ? (g) => opts.onRenameGroup?.(tab, g.id)
+          : undefined,
+        onRecolorGroup: opts.onRecolorGroup
+          ? (g, color) => opts.onRecolorGroup?.(tab, g.id, color)
+          : undefined,
+        onDeleteGroup: opts.onDeleteGroup
+          ? (g) => opts.onDeleteGroup?.(tab, g.id)
+          : undefined,
+      });
+      panel.appendChild(strip.el);
+      groupStripCleanups.set(containerForCleanup, strip.destroy);
+    }
+
+    const groupName =
+      effectiveGroup === GROUP_FILTER_UNGROUPED
+        ? "未分组"
+        : (activeGroupById.get(effectiveGroup)?.name ?? "当前");
+
     if (tab === "files") {
-      if (opts.recent.length > 0) {
-        const list = makeEl("div", "w-recent-list");
-        for (const item of opts.recent) {
-          list.appendChild(buildRecentRow(item, opts));
-        }
-        panel.appendChild(list);
-      } else {
+      if (opts.recent.length === 0) {
         const empty = makeEl("div", "w-recent-empty");
         const emptyIcon = makeEl("span", "w-recent-empty-icon");
         emptyIcon.innerHTML = ICONS.clock;
@@ -571,15 +794,25 @@ function buildRecentPanel(opts: WelcomeOpts): HTMLElement {
         const emptySub = makeEl("div", "w-recent-empty-sub", "打开或保存的文档会显示在这里");
         empty.append(emptyIcon, emptyTitle, emptySub);
         panel.appendChild(empty);
+      } else {
+        const filtered = filterItemsByGroup(opts.recent, effectiveGroup, docGroups);
+        if (filtered.length === 0) {
+          panel.appendChild(
+            buildGroupEmptyState("files", groupName, () => {
+              activeWelcomeGroupByTab.files = GROUP_FILTER_ALL;
+              renderPanel();
+            })
+          );
+        } else {
+          const list = makeEl("div", "w-recent-list");
+          for (const item of filtered) {
+            list.appendChild(buildRecentRow(item, opts, docGroupById));
+          }
+          panel.appendChild(list);
+        }
       }
     } else if (tab === "folders") {
-      if (opts.recentFolders.length > 0) {
-        const list = makeEl("div", "w-recent-list");
-        for (const item of opts.recentFolders) {
-          list.appendChild(buildRecentFolderRow(item, opts));
-        }
-        panel.appendChild(list);
-      } else {
+      if (opts.recentFolders.length === 0) {
         const empty = makeEl("div", "w-recent-empty");
         const emptyIcon = makeEl("span", "w-recent-empty-icon");
         emptyIcon.innerHTML = ICONS.folder;
@@ -587,40 +820,68 @@ function buildRecentPanel(opts: WelcomeOpts): HTMLElement {
         const emptySub = makeEl("div", "w-recent-empty-sub", "打开本地文件夹后将自动记录");
         empty.append(emptyIcon, emptyTitle, emptySub);
         panel.appendChild(empty);
+      } else {
+        const filtered = filterItemsByGroup(opts.recentFolders, effectiveGroup, folderGroups);
+        if (filtered.length === 0) {
+          panel.appendChild(
+            buildGroupEmptyState("folders", groupName, () => {
+              activeWelcomeGroupByTab.folders = GROUP_FILTER_ALL;
+              renderPanel();
+            })
+          );
+        } else {
+          const list = makeEl("div", "w-recent-list");
+          for (const item of filtered) {
+            list.appendChild(buildRecentFolderRow(item, opts, folderGroupById));
+          }
+          panel.appendChild(list);
+        }
       }
-    } else if (webDocs.length > 0) {
-      const MAX_WELCOME_WEB_DOCS = 24;
-      const list = makeEl("div", "w-recent-list");
-      const visibleWebDocs = webDocs.slice(0, MAX_WELCOME_WEB_DOCS);
-      for (const item of visibleWebDocs) {
-        list.appendChild(buildWebDocRow(item, opts, groupById));
-      }
-      if (webDocs.length > MAX_WELCOME_WEB_DOCS) {
-        const moreBtn = makeEl(
-          "button",
-          "w-recent-more-btn",
-          `显示最近 ${MAX_WELCOME_WEB_DOCS} 条（共 ${webDocs.length} 条）· 在侧边栏查看全部`
-        );
-        moreBtn.type = "button";
-        moreBtn.onclick = () => opts.onOpenWebSidebar?.();
-        list.appendChild(moreBtn);
-      }
-      panel.appendChild(list);
     } else {
-      const empty = makeEl("div", "w-recent-empty");
-      const emptyIcon = makeEl("span", "w-recent-empty-icon");
-      emptyIcon.innerHTML = ICONS.globe;
-      const emptyTitle = makeEl("div", "w-recent-empty-title", "暂无网页记录");
-      const emptySub = makeEl(
-        "div",
-        "w-recent-empty-sub",
-        "仅留存手动导入或归类的链接 · 右上角可查全量网页历史"
-      );
-      const emptyBtn = makeEl("button", "w-recent-empty-btn", "打开网页 (⌘L)");
-      emptyBtn.type = "button";
-      emptyBtn.onclick = () => opts.onOpenWebUrl?.();
-      empty.append(emptyIcon, emptyTitle, emptySub, emptyBtn);
-      panel.appendChild(empty);
+      if (webDocs.length === 0) {
+        const empty = makeEl("div", "w-recent-empty");
+        const emptyIcon = makeEl("span", "w-recent-empty-icon");
+        emptyIcon.innerHTML = ICONS.globe;
+        const emptyTitle = makeEl("div", "w-recent-empty-title", "暂无网页记录");
+        const emptySub = makeEl(
+          "div",
+          "w-recent-empty-sub",
+          "仅留存手动导入或归类的链接 · 右上角可查全量网页历史"
+        );
+        const emptyBtn = makeEl("button", "w-recent-empty-btn", "打开网页 (⌘L)");
+        emptyBtn.type = "button";
+        emptyBtn.onclick = () => opts.onOpenWebUrl?.();
+        empty.append(emptyIcon, emptyTitle, emptySub, emptyBtn);
+        panel.appendChild(empty);
+      } else {
+        const filtered = filterItemsByGroup(webDocs, effectiveGroup, webGroups);
+        if (filtered.length === 0) {
+          panel.appendChild(
+            buildGroupEmptyState("web", groupName, () => {
+              activeWelcomeGroupByTab.web = GROUP_FILTER_ALL;
+              renderPanel();
+            })
+          );
+        } else {
+          const MAX_WELCOME_WEB_DOCS = 24;
+          const list = makeEl("div", "w-recent-list");
+          const visibleWebDocs = filtered.slice(0, MAX_WELCOME_WEB_DOCS);
+          for (const item of visibleWebDocs) {
+            list.appendChild(buildWebDocRow(item, opts, webGroupById));
+          }
+          if (filtered.length > MAX_WELCOME_WEB_DOCS) {
+            const moreBtn = makeEl(
+              "button",
+              "w-recent-more-btn",
+              `显示最近 ${MAX_WELCOME_WEB_DOCS} 条（共 ${filtered.length} 条）· 在侧边栏查看全部`
+            );
+            moreBtn.type = "button";
+            moreBtn.onclick = () => opts.onOpenWebSidebar?.();
+            list.appendChild(moreBtn);
+          }
+          panel.appendChild(list);
+        }
+      }
     }
   };
 
@@ -899,6 +1160,8 @@ function buildStarfield(container: HTMLElement): HTMLElement {
 export function renderWelcome(container: HTMLElement, opts: WelcomeOpts): void {
   starfieldCleanups.get(container)?.();
   starfieldCleanups.delete(container);
+  groupStripCleanups.get(container)?.();
+  groupStripCleanups.delete(container);
   container.innerHTML = "";
 
   const wrap = makeEl("div", "welcome");
@@ -953,7 +1216,7 @@ export function renderWelcome(container: HTMLElement, opts: WelcomeOpts): void {
   left.append(cards, buildDropZone());
 
   const body = makeEl("div", "w-body");
-  body.append(left, buildRecentPanel(opts));
+  body.append(left, buildRecentPanel(opts, container));
 
   /* ---- footer shortcut hints ---- */
   const shortcuts = makeEl("div", "w-shortcuts");

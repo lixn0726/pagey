@@ -21,6 +21,8 @@ void GOfficeWebTabFocus(void *nsWindow, const char *tabId);
 void GOfficeWebTabClose(void *nsWindow, const char *tabId);
 char *GOfficeWebTabSetSuspended(void *nsWindow, int suspended);
 void GOfficeWebTabDestroyAll(void *nsWindow);
+void GOfficeWebTabSetExcerptMenu(void *nsWindow, const char *menuJSON);
+char *GOfficeWebTabCaptureSelection(void *nsWindow, const char *tabId, int clipboardFallback);
 */
 import "C"
 
@@ -191,6 +193,36 @@ func newNativeWebTabHooks(win unsafe.Pointer) *server.WebTabHooks {
 				}
 			}
 			return out, nil
+		},
+		SetExcerptMenu: func(menuJSON string) error {
+			cjson := C.CString(menuJSON)
+			defer C.free(unsafe.Pointer(cjson))
+			C.GOfficeWebTabSetExcerptMenu(win, cjson)
+			return nil
+		},
+		CaptureSelection: func(tabID string, clipboardFallback bool) (*server.WebTabSelection, error) {
+			if tabID == "" {
+				return nil, fmt.Errorf("tabId is required")
+			}
+			ctab := C.CString(tabID)
+			defer C.free(unsafe.Pointer(ctab))
+			fb := C.int(0)
+			if clipboardFallback {
+				fb = 1
+			}
+			cjson := C.GOfficeWebTabCaptureSelection(win, ctab, fb)
+			if cjson == nil {
+				return &server.WebTabSelection{}, nil
+			}
+			defer C.free(unsafe.Pointer(cjson))
+			raw := C.GoString(cjson)
+			var sel server.WebTabSelection
+			if raw != "" {
+				if err := json.Unmarshal([]byte(raw), &sel); err != nil {
+					return nil, err
+				}
+			}
+			return &sel, nil
 		},
 	}
 }

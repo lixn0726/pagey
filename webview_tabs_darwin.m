@@ -37,11 +37,108 @@ static const NSTimeInterval kPageyHiddenIdleTimeoutSec = 600.0; // 10 min
 static const NSTimeInterval kPageyIdleSweepIntervalSec = 60.0;  // 1 min sweep
 static void * const kPageyKVOContext = (void *)&kPageyKVOContext;
 
+static NSString * const kPageySelectionMonitorJS =
+    @"(function(){"
+    @"if(window.__pageyExcerptSelInstalled)return;"
+    @"window.__pageyExcerptSelInstalled=true;"
+    @"function extractSel(){"
+    @"var text='',html='';"
+    @"try{"
+    @"var sel=window.getSelection?window.getSelection():null;"
+    @"if(sel&&sel.rangeCount>0&&!sel.isCollapsed){"
+    @"text=sel.toString()||'';"
+    @"if(text.length>0){"
+    @"var box=document.createElement('div');"
+    @"for(var i=0;i<sel.rangeCount;i++){box.appendChild(sel.getRangeAt(i).cloneContents());}"
+    @"html=box.innerHTML||'';"
+    @"if(html.length>204800)html=html.slice(0,204800);"
+    @"}"
+    @"}"
+    @"}catch(e){}"
+    @"if(!text){"
+    @"try{"
+    @"var ae=document.activeElement;"
+    @"if(ae&&(ae.tagName==='TEXTAREA'||(ae.tagName==='INPUT'&&!/^(password|hidden|checkbox|radio|file|button|submit|reset|image|range|color)$/i.test(ae.type||'text')))){"
+    @"var s=ae.selectionStart,en=ae.selectionEnd;"
+    @"if(typeof s==='number'&&typeof en==='number'&&en>s&&typeof ae.value==='string'){text=ae.value.slice(s,en);}"
+    @"}"
+    @"}catch(e){}"
+    @"}"
+    @"var hasSel=!!(text&&text.trim().length>0);"
+    @"return{hasSelection:hasSel,text:hasSel?text:'',html:hasSel?html:''};"
+    @"}"
+    @"function postSel(){"
+    @"try{"
+    @"var h=window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.pageyExcerptSel;"
+    @"if(!h)return;"
+    @"var res=extractSel();"
+    @"h.postMessage({hasSelection:res.hasSelection,text:res.text,html:res.html,frameUrl:String(location.href||''),isTop:window===window.top});"
+    @"}catch(e){}"
+    @"}"
+    @"var timer=null;"
+    @"document.addEventListener('selectionchange',function(){"
+    @"if(timer)clearTimeout(timer);"
+    @"timer=setTimeout(postSel,80);"
+    @"},true);"
+    @"document.addEventListener('mousedown',function(e){"
+    @"if(e&&e.button===2){if(timer){clearTimeout(timer);timer=null;}postSel();}"
+    @"},true);"
+    @"document.addEventListener('contextmenu',function(){"
+    @"if(timer){clearTimeout(timer);timer=null;}postSel();"
+    @"},true);"
+    @"})();";
+
+static NSString * const kPageyCaptureSelectionJS =
+    @"(function(){"
+    @"function grabFromWin(w){"
+    @"try{"
+    @"var doc=w.document;"
+    @"if(!doc)return null;"
+    @"var sel=w.getSelection?w.getSelection():null;"
+    @"var text='',html='';"
+    @"if(sel&&sel.rangeCount>0&&!sel.isCollapsed){"
+    @"text=sel.toString()||'';"
+    @"if(text.length>0){"
+    @"var box=doc.createElement('div');"
+    @"for(var i=0;i<sel.rangeCount;i++){box.appendChild(sel.getRangeAt(i).cloneContents());}"
+    @"html=box.innerHTML||'';"
+    @"if(html.length>204800)html=html.slice(0,204800);"
+    @"}"
+    @"}"
+    @"if(!text){"
+    @"var ae=doc.activeElement;"
+    @"if(ae&&(ae.tagName==='TEXTAREA'||(ae.tagName==='INPUT'&&!/^(password|hidden|checkbox|radio|file|button|submit|reset|image|range|color)$/i.test(ae.type||'text')))){"
+    @"try{"
+    @"var s=ae.selectionStart,en=ae.selectionEnd;"
+    @"if(typeof s==='number'&&typeof en==='number'&&en>s&&typeof ae.value==='string'){text=ae.value.slice(s,en);}"
+    @"}catch(e){}"
+    @"}"
+    @"}"
+    @"if(text&&text.trim().length>0){return{text:text,html:html};}"
+    @"var frames=doc.querySelectorAll('iframe, frame');"
+    @"for(var j=0;j<frames.length;j++){"
+    @"try{"
+    @"var cw=frames[j].contentWindow;"
+    @"if(cw){var sub=grabFromWin(cw);if(sub&&sub.text)return sub;}"
+    @"}catch(e){}"
+    @"}"
+    @"}catch(e){}"
+    @"return null;"
+    @"}"
+    @"var res=grabFromWin(window)||{text:'',html:''};"
+    @"return{text:res.text||'',html:res.html||'',url:String(location.href||''),title:String(document.title||'')};"
+    @"})();";
+
 @class PageyWebTabManager;
 
 @protocol PageyWebTabFocusSink <NSObject>
 - (void)emitFocusForTabId:(NSString *)tabId;
 - (void)clearFocusForTabId:(NSString *)tabId;
+- (NSMenuItem *)buildExcerptMenuItemForTabId:(NSString *)tabId;
+@end
+
+@interface PageyWeakScriptMessageHandler : NSObject <WKScriptMessageHandler>
+@property (nonatomic, assign) PageyWebTabManager *manager;
 @end
 
 #pragma mark - PageyWebTabOverlayContainer
@@ -79,6 +176,10 @@ static void * const kPageyKVOContext = (void *)&kPageyKVOContext;
 @interface PageyChildWebView : WKWebView
 @property (nonatomic, copy) NSString *pageyTabId;
 @property (nonatomic, assign) id<PageyWebTabFocusSink> pageyManager;
+@property (nonatomic, copy) NSString *lastSelectionText;
+@property (nonatomic, copy) NSString *lastSelectionHTML;
+@property (nonatomic, copy) NSString *lastSelectionFrameURL;
+@property (nonatomic, assign) double lastSelectionTime;
 @end
 
 @implementation PageyChildWebView
@@ -86,6 +187,12 @@ static void * const kPageyKVOContext = (void *)&kPageyKVOContext;
 - (void)dealloc {
     [_pageyTabId release];
     _pageyTabId = nil;
+    [_lastSelectionText release];
+    _lastSelectionText = nil;
+    [_lastSelectionHTML release];
+    _lastSelectionHTML = nil;
+    [_lastSelectionFrameURL release];
+    _lastSelectionFrameURL = nil;
     _pageyManager = nil;
     [super dealloc];
 }
@@ -171,6 +278,50 @@ static void * const kPageyKVOContext = (void *)&kPageyKVOContext;
         [self.pageyManager clearFocusForTabId:self.pageyTabId];
     }
     return ok;
+}
+
+- (void)willOpenMenu:(NSMenu *)menu withEvent:(NSEvent *)event {
+    [super willOpenMenu:menu withEvent:event];
+    if (menu == nil || self.pageyManager == nil) {
+        return;
+    }
+    NSInteger copyIndex = -1;
+    BOOL hasCopyItem = NO;
+    NSArray<NSMenuItem *> *items = menu.itemArray;
+    for (NSInteger i = 0; i < (NSInteger)items.count; i++) {
+        NSMenuItem *item = items[(NSUInteger)i];
+        if (item.isSeparatorItem) continue;
+        BOOL isCopy = ([item.identifier isEqualToString:@"WKMenuItemIdentifierCopy"] ||
+                       item.action == @selector(copy:));
+        if (isCopy) {
+            copyIndex = i;
+            if (item.enabled) {
+                hasCopyItem = YES;
+            }
+            break;
+        }
+    }
+    BOOL hasSelection = hasCopyItem || (self.lastSelectionText.length > 0);
+    if (!hasSelection) {
+        return;
+    }
+    NSMenuItem *excerptItem = [self.pageyManager buildExcerptMenuItemForTabId:self.pageyTabId];
+    if (excerptItem == nil) {
+        return;
+    }
+    if (copyIndex >= 0) {
+        NSInteger insertIdx = copyIndex + 1;
+        [menu insertItem:excerptItem atIndex:insertIdx];
+        NSInteger afterIdx = insertIdx + 1;
+        if (afterIdx < menu.numberOfItems && ![menu itemAtIndex:afterIdx].isSeparatorItem) {
+            [menu insertItem:[NSMenuItem separatorItem] atIndex:afterIdx];
+        }
+    } else {
+        [menu insertItem:excerptItem atIndex:0];
+        if (menu.numberOfItems > 1 && ![menu itemAtIndex:1].isSeparatorItem) {
+            [menu insertItem:[NSMenuItem separatorItem] atIndex:1];
+        }
+    }
 }
 
 @end
@@ -295,6 +446,73 @@ static void * const kPageyKVOContext = (void *)&kPageyKVOContext;
 
 @end
 
+#pragma mark - PageySelectionCollector
+
+@interface PageySelectionCollector : NSObject
+@property (nonatomic, retain) NSLock *lock;
+@property (nonatomic, assign) dispatch_semaphore_t sem;
+@property (nonatomic, copy) NSString *text;
+@property (nonatomic, copy) NSString *html;
+@property (nonatomic, copy) NSString *url;
+@property (nonatomic, copy) NSString *title;
+@property (nonatomic, assign) BOOL fromClipboard;
+@property (nonatomic, assign) BOOL finished;
+- (void)finishWithText:(NSString *)text
+                  html:(NSString *)html
+                   url:(NSString *)url
+                 title:(NSString *)title
+         fromClipboard:(BOOL)fromClipboard;
+@end
+
+@implementation PageySelectionCollector
+
+- (instancetype)init {
+    self = [super init];
+    if (self != nil) {
+        _lock = [[NSLock alloc] init];
+        _sem = dispatch_semaphore_create(0);
+    }
+    return self;
+}
+
+- (void)finishWithText:(NSString *)text
+                  html:(NSString *)html
+                   url:(NSString *)url
+                 title:(NSString *)title
+         fromClipboard:(BOOL)fromClipboard {
+    [self.lock lock];
+    if (!self.finished) {
+        self.finished = YES;
+        self.text = text ?: @"";
+        self.html = html ?: @"";
+        self.url = url ?: @"";
+        self.title = title ?: @"";
+        self.fromClipboard = fromClipboard;
+    }
+    [self.lock unlock];
+    dispatch_semaphore_signal(self.sem);
+}
+
+- (void)dealloc {
+    if (_sem != NULL) {
+        dispatch_release(_sem);
+        _sem = NULL;
+    }
+    [_lock release];
+    _lock = nil;
+    [_text release];
+    _text = nil;
+    [_html release];
+    _html = nil;
+    [_url release];
+    _url = nil;
+    [_title release];
+    _title = nil;
+    [super dealloc];
+}
+
+@end
+
 #pragma mark - PageyWebTabManager
 
 @interface PageyWebTabManager : NSObject <WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate, NSWindowDelegate, PageyWebTabFocusSink>
@@ -309,6 +527,23 @@ static void * const kPageyKVOContext = (void *)&kPageyKVOContext;
 @property (nonatomic, assign) dispatch_source_t idleTimer;
 @property (nonatomic, retain) PageyChildWebView *warmWebView;
 @property (nonatomic, assign) BOOL warmupScheduled;
+@property (nonatomic, retain) NSDictionary *excerptMenuSpec;
+- (void)handleExcerptScriptMessage:(WKScriptMessage *)message;
+@end
+
+@implementation PageyWeakScriptMessageHandler
+
+- (void)dealloc {
+    _manager = nil;
+    [super dealloc];
+}
+
+- (void)userContentController:(WKUserContentController *)userContentController
+      didReceiveScriptMessage:(WKScriptMessage *)message {
+    (void)userContentController;
+    [self.manager handleExcerptScriptMessage:message];
+}
+
 @end
 
 static NSMapTable<NSWindow *, PageyWebTabManager *> *gPageyManagers = nil;
@@ -376,6 +611,8 @@ static NSMapTable<NSWindow *, PageyWebTabManager *> *gPageyManagers = nil;
     _downloadPaths = nil;
     [_lastFocusedTabId release];
     _lastFocusedTabId = nil;
+    [_excerptMenuSpec release];
+    _excerptMenuSpec = nil;
     [_container release];
     _container = nil;
     [super dealloc];
@@ -434,6 +671,7 @@ static NSMapTable<NSWindow *, PageyWebTabManager *> *gPageyManagers = nil;
         [entry.webView closeAllMediaPresentationsWithCompletionHandler:nil];
     }
     [entry stopObserving];
+    [entry.webView.configuration.userContentController removeScriptMessageHandlerForName:@"pageyExcerptSel"];
     entry.webView.navigationDelegate = nil;
     entry.webView.UIDelegate = nil;
     entry.webView.pageyManager = nil;
@@ -506,6 +744,15 @@ static NSMapTable<NSWindow *, PageyWebTabManager *> *gPageyManagers = nil;
     cfg.websiteDataStore = [WKWebsiteDataStore defaultDataStore];
     cfg.preferences.javaScriptCanOpenWindowsAutomatically = YES;
     cfg.defaultWebpagePreferences.preferredContentMode = WKContentModeDesktop;
+
+    WKUserContentController *ucc = cfg.userContentController;
+    WKUserScript *script = [[[WKUserScript alloc] initWithSource:kPageySelectionMonitorJS
+                                                   injectionTime:WKUserScriptInjectionTimeAtDocumentEnd
+                                                forMainFrameOnly:NO] autorelease];
+    [ucc addUserScript:script];
+    PageyWeakScriptMessageHandler *handler = [[[PageyWeakScriptMessageHandler alloc] init] autorelease];
+    handler.manager = self;
+    [ucc addScriptMessageHandler:handler name:@"pageyExcerptSel"];
     return cfg;
 }
 
@@ -865,6 +1112,7 @@ static NSMapTable<NSWindow *, PageyWebTabManager *> *gPageyManagers = nil;
     [self stopIdleTimer];
     if (self.warmWebView != nil) {
         [self.warmWebView stopLoading];
+        [self.warmWebView.configuration.userContentController removeScriptMessageHandlerForName:@"pageyExcerptSel"];
         self.warmWebView = nil;
     }
     self.warmupScheduled = NO;
@@ -873,6 +1121,7 @@ static NSMapTable<NSWindow *, PageyWebTabManager *> *gPageyManagers = nil;
     }
     [self.entries removeAllObjects];
     self.lastFocusedTabId = nil;
+    self.excerptMenuSpec = nil;
 
     NSArray<PageyPopupPanel *> *panelsCopy = [[self.popupPanels copy] autorelease];
     for (PageyPopupPanel *panel in panelsCopy) {
@@ -1483,6 +1732,225 @@ didFailWithError:(NSError *)error
     [self.downloadPaths removeObjectForKey:key];
 }
 
+#pragma mark - Excerpt Selection & Context Menu
+
+- (void)handleExcerptScriptMessage:(WKScriptMessage *)message {
+    if (message == nil) return;
+    if (![message.webView isKindOfClass:[PageyChildWebView class]]) return;
+    PageyChildWebView *wv = (PageyChildWebView *)message.webView;
+    if (![message.body isKindOfClass:[NSDictionary class]]) return;
+
+    NSDictionary *body = (NSDictionary *)message.body;
+    BOOL hasSelection = [body[@"hasSelection"] respondsToSelector:@selector(boolValue)]
+        ? [body[@"hasSelection"] boolValue]
+        : NO;
+    BOOL isTop = [body[@"isTop"] respondsToSelector:@selector(boolValue)]
+        ? [body[@"isTop"] boolValue]
+        : NO;
+    NSString *frameURL = [body[@"frameUrl"] isKindOfClass:[NSString class]] ? body[@"frameUrl"] : @"";
+    NSString *text = [body[@"text"] isKindOfClass:[NSString class]] ? body[@"text"] : @"";
+    NSString *html = [body[@"html"] isKindOfClass:[NSString class]] ? body[@"html"] : @"";
+
+    if (hasSelection && text.length > 0) {
+        wv.lastSelectionText = text;
+        wv.lastSelectionHTML = html;
+        wv.lastSelectionFrameURL = frameURL;
+        wv.lastSelectionTime = CFAbsoluteTimeGetCurrent();
+    } else if (isTop) {
+        wv.lastSelectionText = nil;
+        wv.lastSelectionHTML = nil;
+        wv.lastSelectionFrameURL = nil;
+        wv.lastSelectionTime = 0;
+    } else if (frameURL.length > 0 && [wv.lastSelectionFrameURL isEqualToString:frameURL]) {
+        wv.lastSelectionText = nil;
+        wv.lastSelectionHTML = nil;
+        wv.lastSelectionFrameURL = nil;
+        wv.lastSelectionTime = 0;
+    }
+}
+
+- (NSMenuItem *)makeExcerptActionItemWithTitle:(NSString *)title
+                                        source:(NSString *)sourceTabId
+                                        action:(NSString *)actionStr
+                                   tabTargetId:(NSString *)tabTargetId
+                                          path:(NSString *)path
+                                       docKind:(NSString *)docKind {
+    NSMenuItem *mi = [[[NSMenuItem alloc] initWithTitle:title
+                                                 action:@selector(handleExcerptMenuItem:)
+                                          keyEquivalent:@""] autorelease];
+    mi.target = self;
+    mi.representedObject = @{
+        @"sourceTabId": sourceTabId ?: @"",
+        @"action": actionStr ?: @"",
+        @"tabTargetId": tabTargetId ?: @"",
+        @"path": path ?: @"",
+        @"docKind": docKind ?: @"",
+    };
+    return mi;
+}
+
+- (NSMenuItem *)buildExcerptMenuItemForTabId:(NSString *)tabId {
+    NSMenuItem *rootItem = [[[NSMenuItem alloc] initWithTitle:@"摘抄到"
+                                                       action:nil
+                                                keyEquivalent:@""] autorelease];
+    NSMenu *submenu = [[[NSMenu alloc] initWithTitle:@"摘抄到"] autorelease];
+
+    NSDictionary *spec = [self.excerptMenuSpec isKindOfClass:[NSDictionary class]] ? self.excerptMenuSpec : nil;
+    NSArray *rawItems = [spec[@"items"] isKindOfClass:[NSArray class]] ? spec[@"items"] : nil;
+    NSString *srcTabId = tabId ?: @"";
+
+    if (rawItems.count > 0) {
+        NSString *prevSection = nil;
+        for (id obj in rawItems) {
+            if (![obj isKindOfClass:[NSDictionary class]]) continue;
+            NSDictionary *itemSpec = (NSDictionary *)obj;
+            NSString *actionStr = [itemSpec[@"action"] isKindOfClass:[NSString class]] ? itemSpec[@"action"] : @"";
+            NSString *label = [itemSpec[@"label"] isKindOfClass:[NSString class]] ? itemSpec[@"label"] : @"";
+            if (actionStr.length == 0 || label.length == 0) continue;
+
+            NSString *badge = [itemSpec[@"badge"] isKindOfClass:[NSString class]] ? itemSpec[@"badge"] : @"";
+            NSString *section = [itemSpec[@"section"] isKindOfClass:[NSString class]] ? itemSpec[@"section"] : @"";
+            NSString *tabTargetId = [itemSpec[@"tabId"] isKindOfClass:[NSString class]] ? itemSpec[@"tabId"] : @"";
+            NSString *path = [itemSpec[@"path"] isKindOfClass:[NSString class]] ? itemSpec[@"path"] : @"";
+            NSString *docKind = [itemSpec[@"docKind"] isKindOfClass:[NSString class]] ? itemSpec[@"docKind"] : @"";
+
+            if (prevSection != nil && section.length > 0 && ![section isEqualToString:prevSection]) {
+                if (submenu.numberOfItems > 0 && ![submenu.itemArray.lastObject isSeparatorItem]) {
+                    [submenu addItem:[NSMenuItem separatorItem]];
+                }
+            }
+            if (section.length > 0) {
+                prevSection = section;
+            }
+
+            NSString *title = (badge.length > 0)
+                ? [NSString stringWithFormat:@"%@（%@）", label, badge]
+                : label;
+            [submenu addItem:[self makeExcerptActionItemWithTitle:title
+                                                           source:srcTabId
+                                                           action:actionStr
+                                                      tabTargetId:tabTargetId
+                                                             path:path
+                                                          docKind:docKind]];
+        }
+    }
+
+    if (submenu.numberOfItems == 0) {
+        [submenu addItem:[self makeExcerptActionItemWithTitle:@"新建 Markdown 并写入"
+                                                       source:srcTabId
+                                                       action:@"new-md"
+                                                  tabTargetId:@""
+                                                         path:@""
+                                                      docKind:@"md"]];
+        [submenu addItem:[self makeExcerptActionItemWithTitle:@"更多目标…"
+                                                       source:srcTabId
+                                                       action:@"picker"
+                                                  tabTargetId:@""
+                                                         path:@""
+                                                      docKind:@""]];
+    }
+
+    [submenu addItem:[NSMenuItem separatorItem]];
+    BOOL plainText = [spec[@"plainText"] respondsToSelector:@selector(boolValue)]
+        ? [spec[@"plainText"] boolValue]
+        : NO;
+    NSMenuItem *toggleItem = [self makeExcerptActionItemWithTitle:@"附带来源出处"
+                                                           source:srcTabId
+                                                           action:@"toggle-plain"
+                                                      tabTargetId:@""
+                                                             path:@""
+                                                          docKind:@""];
+    toggleItem.state = plainText ? NSControlStateValueOff : NSControlStateValueOn;
+    [submenu addItem:toggleItem];
+
+    rootItem.submenu = submenu;
+    return rootItem;
+}
+
+- (void)handleExcerptMenuItem:(NSMenuItem *)sender {
+    if (![sender.representedObject isKindOfClass:[NSDictionary class]]) return;
+    NSDictionary *rep = (NSDictionary *)sender.representedObject;
+    NSString *sourceTabId = [rep[@"sourceTabId"] isKindOfClass:[NSString class]] ? rep[@"sourceTabId"] : @"";
+    NSString *action = [rep[@"action"] isKindOfClass:[NSString class]] ? rep[@"action"] : @"";
+    if (sourceTabId.length == 0 || action.length == 0) return;
+
+    if ([action isEqualToString:@"toggle-plain"]) {
+        [self emitEvent:@{
+            @"type": @"excerpt-toggle-plain",
+            @"tabId": sourceTabId,
+        }];
+        return;
+    }
+
+    NSString *tabTargetId = [rep[@"tabTargetId"] isKindOfClass:[NSString class]] ? rep[@"tabTargetId"] : @"";
+    NSString *path = [rep[@"path"] isKindOfClass:[NSString class]] ? rep[@"path"] : @"";
+
+    PageyWebTabEntry *entry = self.entries[sourceTabId];
+    PageyChildWebView *wv = entry ? entry.webView : nil;
+    if (wv == nil) {
+        [self emitEvent:@{
+            @"type": @"excerpt",
+            @"tabId": sourceTabId,
+            @"action": action,
+            @"tabTargetId": tabTargetId,
+            @"path": path,
+            @"text": @"",
+            @"html": @"",
+            @"url": entry.url ?: @"",
+            @"title": @"",
+        }];
+        return;
+    }
+
+    NSString *srcCopy = [[sourceTabId copy] autorelease];
+    NSString *actCopy = [[action copy] autorelease];
+    NSString *targetCopy = [[tabTargetId copy] autorelease];
+    NSString *pathCopy = [[path copy] autorelease];
+    NSWindow *win = self.window;
+
+    [wv evaluateJavaScript:kPageyCaptureSelectionJS completionHandler:^(id result, NSError *err) {
+        (void)err;
+        @autoreleasepool {
+            PageyWebTabManager *mgr = [PageyWebTabManager managerForWindow:win create:NO];
+            if (mgr == nil) return;
+
+            NSString *text = @"";
+            NSString *html = @"";
+            NSString *pageURL = @"";
+            NSString *pageTitle = @"";
+            if ([result isKindOfClass:[NSDictionary class]]) {
+                NSDictionary *d = (NSDictionary *)result;
+                if ([d[@"text"] isKindOfClass:[NSString class]]) text = d[@"text"];
+                if ([d[@"html"] isKindOfClass:[NSString class]]) html = d[@"html"];
+                if ([d[@"url"] isKindOfClass:[NSString class]]) pageURL = d[@"url"];
+                if ([d[@"title"] isKindOfClass:[NSString class]]) pageTitle = d[@"title"];
+            }
+            if (text.length == 0 && wv.lastSelectionText.length > 0) {
+                text = wv.lastSelectionText;
+                html = wv.lastSelectionHTML ?: @"";
+            }
+            if (pageURL.length == 0) {
+                pageURL = wv.URL.absoluteString ?: @"";
+            }
+            if (pageTitle.length == 0) {
+                pageTitle = wv.title ?: @"";
+            }
+
+            [mgr emitEvent:@{
+                @"type": @"excerpt",
+                @"tabId": srcCopy,
+                @"action": actCopy,
+                @"tabTargetId": targetCopy,
+                @"path": pathCopy,
+                @"text": text ?: @"",
+                @"html": html ?: @"",
+                @"url": pageURL ?: @"",
+                @"title": pageTitle ?: @"",
+            }];
+        }
+    }];
+}
+
 @end
 
 #pragma mark - C Bridge Functions
@@ -1737,10 +2205,13 @@ char *GOfficeWebTabSetSuspended(void *nsWindow, int suspended) {
                 for (PageyWebTabEntry *entry in visibleEntries) {
                     PageyChildWebView *wv = entry.webView;
                     NSString *tabId = [[entry.tabId copy] autorelease];
+                    CGFloat scale = (wv.window != nil && wv.window.backingScaleFactor > 1.0)
+                        ? wv.window.backingScaleFactor
+                        : 2.0;
                     WKSnapshotConfiguration *snapCfg = [[[WKSnapshotConfiguration alloc] init] autorelease];
                     snapCfg.afterScreenUpdates = NO;
                     if (wv.bounds.size.width > 1.0) {
-                        snapCfg.snapshotWidth = @(fmin(wv.bounds.size.width, 960.0));
+                        snapCfg.snapshotWidth = @(wv.bounds.size.width);
                     }
                     [wv takeSnapshotWithConfiguration:snapCfg completionHandler:^(NSImage *img, NSError *err) {
                         (void)err;
@@ -1759,7 +2230,15 @@ char *GOfficeWebTabSetSuspended(void *nsWindow, int suspended) {
                                 }
                                 return;
                             }
-                            CGImageRef cgImg = [img CGImageForProposedRect:NULL context:nil hints:nil];
+                            NSRect proposed = NSMakeRect(0, 0, img.size.width, img.size.height);
+                            NSAffineTransform *xform = [NSAffineTransform transform];
+                            [xform scaleBy:scale];
+                            CGImageRef cgImg = [img CGImageForProposedRect:&proposed
+                                                                   context:nil
+                                                                     hints:@{ NSImageHintCTM: xform }];
+                            if (cgImg == NULL) {
+                                cgImg = [img CGImageForProposedRect:NULL context:nil hints:nil];
+                            }
                             if (cgImg == NULL) {
                                 BOOL done = NO;
                                 [collector.lock lock];
@@ -1777,7 +2256,7 @@ char *GOfficeWebTabSetSuspended(void *nsWindow, int suspended) {
                                     NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithCGImage:cgImg];
                                     CGImageRelease(cgImg);
                                     NSData *jpeg = rep ? [rep representationUsingType:NSBitmapImageFileTypeJPEG
-                                                                           properties:@{NSImageCompressionFactor: @0.72}] : nil;
+                                                                           properties:@{NSImageCompressionFactor: @0.92}] : nil;
                                     [rep release];
                                     NSString *dataURL = nil;
                                     if (jpeg != nil && jpeg.length > 0 && tabId.length > 0) {
@@ -1805,7 +2284,7 @@ char *GOfficeWebTabSetSuspended(void *nsWindow, int suspended) {
             }
         });
 
-        long waitRes = dispatch_semaphore_wait(collector.sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(180 * NSEC_PER_MSEC)));
+        long waitRes = dispatch_semaphore_wait(collector.sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(320 * NSEC_PER_MSEC)));
         if (waitRes != 0) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 @autoreleasepool {
@@ -1849,5 +2328,178 @@ void GOfficeWebTabDestroyAll(void *nsWindow) {
                 }
             });
         }
+    }
+}
+
+void GOfficeWebTabSetExcerptMenu(void *nsWindow, const char *menuJSON) {
+    if (nsWindow == NULL) return;
+    @autoreleasepool {
+        NSWindow *win = (NSWindow *)nsWindow;
+        NSDictionary *parsed = nil;
+        if (menuJSON != NULL && menuJSON[0] != '\0') {
+            NSData *data = [NSData dataWithBytes:menuJSON length:strlen(menuJSON)];
+            NSError *err = nil;
+            id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:&err];
+            if (err == nil && [obj isKindOfClass:[NSDictionary class]]) {
+                parsed = (NSDictionary *)obj;
+            }
+        }
+        NSDictionary *retainedSpec = [parsed copy];
+        pageyRunOnMainAsync(^{
+            PageyWebTabManager *mgr = [PageyWebTabManager managerForWindow:win create:YES];
+            if (mgr != nil) {
+                mgr.excerptMenuSpec = retainedSpec;
+            }
+        });
+        [retainedSpec release];
+    }
+}
+
+char *GOfficeWebTabCaptureSelection(void *nsWindow, const char *tabId, int clipboardFallback) {
+    if (nsWindow == NULL || tabId == NULL || tabId[0] == '\0') {
+        return strdup("{}");
+    }
+    @autoreleasepool {
+        if ([NSThread isMainThread]) {
+            return strdup("{}");
+        }
+        NSWindow *win = (NSWindow *)nsWindow;
+        NSString *tid = pageyCopyNSString(tabId);
+        if (tid == nil || tid.length == 0) {
+            [tid release];
+            return strdup("{}");
+        }
+        BOOL useClipboard = (clipboardFallback != 0);
+        PageySelectionCollector *collector = [[PageySelectionCollector alloc] init];
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            @autoreleasepool {
+                PageyWebTabManager *mgr = [PageyWebTabManager managerForWindow:win create:NO];
+                PageyWebTabEntry *entry = (mgr != nil) ? mgr.entries[tid] : nil;
+                PageyChildWebView *wv = (entry != nil) ? entry.webView : nil;
+                if (wv == nil) {
+                    [collector finishWithText:@""
+                                         html:@""
+                                          url:(entry.url ?: @"")
+                                        title:@""
+                                fromClipboard:NO];
+                    return;
+                }
+
+                [wv evaluateJavaScript:kPageyCaptureSelectionJS completionHandler:^(id result, NSError *err) {
+                    (void)err;
+                    @autoreleasepool {
+                        NSString *text = @"";
+                        NSString *html = @"";
+                        NSString *pageURL = @"";
+                        NSString *pageTitle = @"";
+                        if ([result isKindOfClass:[NSDictionary class]]) {
+                            NSDictionary *d = (NSDictionary *)result;
+                            if ([d[@"text"] isKindOfClass:[NSString class]]) text = d[@"text"];
+                            if ([d[@"html"] isKindOfClass:[NSString class]]) html = d[@"html"];
+                            if ([d[@"url"] isKindOfClass:[NSString class]]) pageURL = d[@"url"];
+                            if ([d[@"title"] isKindOfClass:[NSString class]]) pageTitle = d[@"title"];
+                        }
+                        if (pageURL.length == 0) {
+                            pageURL = wv.URL.absoluteString ?: @"";
+                        }
+                        if (pageTitle.length == 0) {
+                            pageTitle = wv.title ?: @"";
+                        }
+
+                        if (text.length > 0) {
+                            [collector finishWithText:text
+                                                 html:html
+                                                  url:pageURL
+                                                title:pageTitle
+                                        fromClipboard:NO];
+                            return;
+                        }
+                        if (wv.lastSelectionText.length > 0) {
+                            [collector finishWithText:wv.lastSelectionText
+                                                 html:(wv.lastSelectionHTML ?: @"")
+                                                  url:pageURL
+                                                title:pageTitle
+                                        fromClipboard:NO];
+                            return;
+                        }
+                        if (!useClipboard) {
+                            [collector finishWithText:@""
+                                                 html:@""
+                                                  url:pageURL
+                                                title:pageTitle
+                                        fromClipboard:NO];
+                            return;
+                        }
+
+                        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+                        NSInteger prevChange = pb.changeCount;
+                        NSString *prevPlain = [[[pb stringForType:NSPasteboardTypeString] copy] autorelease];
+                        NSString *urlCopy = [[pageURL copy] autorelease];
+                        NSString *titleCopy = [[pageTitle copy] autorelease];
+
+                        if (mgr.window != nil) {
+                            [mgr.window makeFirstResponder:wv];
+                        }
+                        [NSApp sendAction:@selector(copy:) to:nil from:wv];
+
+                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(120 * NSEC_PER_MSEC)),
+                                       dispatch_get_main_queue(), ^{
+                            @autoreleasepool {
+                                NSString *clipText = @"";
+                                NSString *clipHTML = @"";
+                                BOOL gotClip = NO;
+                                if (pb.changeCount != prevChange) {
+                                    NSString *s = [pb stringForType:NSPasteboardTypeString];
+                                    NSString *h = [pb stringForType:NSPasteboardTypeHTML];
+                                    if (s.length > 0) {
+                                        clipText = s;
+                                        clipHTML = h ?: @"";
+                                        gotClip = YES;
+                                    }
+                                    [pb clearContents];
+                                    if (prevPlain != nil) {
+                                        [pb setString:prevPlain forType:NSPasteboardTypeString];
+                                    }
+                                }
+                                [collector finishWithText:clipText
+                                                     html:clipHTML
+                                                      url:urlCopy
+                                                    title:titleCopy
+                                            fromClipboard:gotClip];
+                            }
+                        });
+                    }
+                }];
+            }
+        });
+
+        dispatch_semaphore_wait(collector.sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(550 * NSEC_PER_MSEC)));
+
+        NSDictionary *payload = nil;
+        [collector.lock lock];
+        payload = @{
+            @"text": collector.text ?: @"",
+            @"html": collector.html ?: @"",
+            @"url": collector.url ?: @"",
+            @"title": collector.title ?: @"",
+            @"fromClipboard": @(collector.fromClipboard),
+        };
+        [collector.lock unlock];
+
+        [collector release];
+        [tid release];
+
+        if (payload == nil || ![NSJSONSerialization isValidJSONObject:payload]) {
+            return strdup("{}");
+        }
+        NSError *jsonErr = nil;
+        NSData *jsonData = [NSJSONSerialization dataWithJSONObject:payload options:0 error:&jsonErr];
+        if (jsonData == nil || jsonErr != nil) {
+            return strdup("{}");
+        }
+        NSString *jsonStr = [[[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding] autorelease];
+        const char *utf8 = jsonStr.UTF8String;
+        return utf8 ? strdup(utf8) : strdup("{}");
     }
 }

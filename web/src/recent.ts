@@ -1,5 +1,19 @@
-import type { RecentFolder, RecentItem, WebDocGroup, WebDocItem } from "./api";
-import { ICONS, closePopovers, openPopover } from "./ui";
+import type {
+  RecentDocGroup,
+  RecentFolder,
+  RecentFolderGroup,
+  RecentItem,
+  WebDocGroup,
+  WebDocItem,
+  WebGroupColor,
+} from "./api";
+import {
+  GROUP_FILTER_ALL,
+  createGroupStrip,
+  filterItemsByGroup,
+  resolveEffectiveGroupFilter,
+} from "./groupStrip";
+import { ICONS, closePopovers, openMenu, openPopover, type MenuItem } from "./ui";
 import {
   WEB_PROVIDERS,
   displayWebDocTitle,
@@ -80,6 +94,8 @@ export interface RecentPopoverOpts {
   items: RecentItem[];
   folders: RecentFolder[];
   webDocs?: WebDocItem[];
+  docGroups?: RecentDocGroup[];
+  folderGroups?: RecentFolderGroup[];
   webGroups?: WebDocGroup[];
   currentPath?: string;
   currentFolderPath?: string;
@@ -103,11 +119,55 @@ export interface RecentPopoverOpts {
   onOpenDialog: () => void;
   onOpenFolderDialog: () => void;
   onOpenWebUrlDialog?: () => void;
+  onSetRecentGroup?: (path: string, groupId: string) => Promise<RecentItem[]>;
+  onSetRecentFolderGroup?: (path: string, groupId: string) => Promise<RecentFolder[]>;
+  onCreateGroup?: (scope: "files" | "folders" | "web") => Promise<WebDocGroup[] | void> | void;
+  onRenameGroup?: (
+    scope: "files" | "folders" | "web",
+    group: WebDocGroup
+  ) => Promise<WebDocGroup[] | void> | void;
+  onRecolorGroup?: (
+    scope: "files" | "folders" | "web",
+    group: WebDocGroup,
+    color: WebGroupColor
+  ) => Promise<WebDocGroup[] | void> | void;
+  onDeleteGroup?: (
+    scope: "files" | "folders" | "web",
+    group: WebDocGroup
+  ) => Promise<{ groups: WebDocGroup[]; items?: RecentItem[]; folders?: RecentFolder[] } | void> | void;
   onClose?: () => void;
 }
 
 const ACTION_BTN_SELECTOR =
-  "button.recent-item-reveal, button.recent-item-del, button.recent-pop-clear, button.recent-pop-tab, button.recent-search-clear, button.recent-empty-btn";
+  "button.recent-item-reveal, button.recent-item-del, button.recent-pop-clear, button.recent-pop-tab, button.recent-search-clear, button.recent-empty-btn, button.group-pill, button.group-strip-nav, button.group-strip-add";
+
+function buildDocGroupSubmenuItems(
+  currentGroupId: string | undefined,
+  groups: WebDocGroup[],
+  onPick: (groupId: string) => void,
+  onCreateGroup?: () => void
+): MenuItem[] {
+  const sortedGroups = [...groups].sort(
+    (a, b) => (a.order ?? 0) - (b.order ?? 0) || (a.createdAt ?? 0) - (b.createdAt ?? 0)
+  );
+  const menuItems: MenuItem[] = sortedGroups.map((g) => ({
+    label: g.name,
+    checked: currentGroupId === g.id,
+    onSelect: () => onPick(g.id),
+  }));
+  if (currentGroupId) {
+    if (menuItems.length > 0) menuItems.push({ type: "sep" });
+    menuItems.push({ label: "移出分组", onSelect: () => onPick("") });
+  }
+  if (onCreateGroup) {
+    if (menuItems.length > 0) menuItems.push({ type: "sep" });
+    menuItems.push({ label: "新建分组…", icon: ICONS.plus, onSelect: onCreateGroup });
+  }
+  if (menuItems.length === 0) {
+    menuItems.push({ label: "暂无分组", disabled: true });
+  }
+  return menuItems;
+}
 
 function setHidden(el: HTMLElement, hidden: boolean): void {
   el.classList.toggle("hidden", hidden);
@@ -120,6 +180,7 @@ function makePopoverRowBase(opts: {
   name: string;
   path: string;
   subtitle?: string;
+  group?: WebDocGroup;
   openedAt: number;
   isCurrent: boolean;
   isOpen?: boolean;
@@ -133,6 +194,7 @@ function makePopoverRowBase(opts: {
   onRemove: () => Promise<void>;
   onSelect: () => void;
   onFocusOrHover: () => void;
+  onContextMenu?: (e: MouseEvent) => void;
 }): HTMLElement {
   const row = document.createElement("div");
   row.className =
@@ -179,7 +241,29 @@ function makePopoverRowBase(opts: {
   pathEl.textContent = opts.subtitle ?? formatDir(opts.path);
   pathEl.title = opts.path;
 
-  info.append(nameRow, pathEl);
+  if (opts.group) {
+    const subRow = document.createElement("div");
+    subRow.className = "recent-item-sub-row";
+    subRow.style.display = "flex";
+    subRow.style.alignItems = "center";
+    subRow.style.gap = "6px";
+    subRow.style.minWidth = "0";
+
+    const gBadge = document.createElement("span");
+    gBadge.className = "web-doc-group-badge";
+    gBadge.style.flex = "none";
+    const gDot = document.createElement("span");
+    gDot.className = "web-group-dot";
+    if (opts.group.color) gDot.classList.add(`wd-dot-${opts.group.color}`);
+    const gName = document.createElement("span");
+    gName.textContent = opts.group.name;
+    gBadge.append(gDot, gName);
+
+    subRow.append(gBadge, pathEl);
+    info.append(nameRow, subRow);
+  } else {
+    info.append(nameRow, pathEl);
+  }
 
   const timeEl = document.createElement("span");
   timeEl.className = "recent-item-time";
@@ -233,6 +317,10 @@ function makePopoverRowBase(opts: {
     opts.onSelect();
   };
 
+  if (opts.onContextMenu) {
+    row.oncontextmenu = opts.onContextMenu;
+  }
+
   if (revealBtn) {
     row.append(iconEl, info, timeEl, revealBtn, delBtn);
   } else {
@@ -268,7 +356,18 @@ export function openRecentPopover(anchor: HTMLElement, opts: RecentPopoverOpts):
   let items = [...opts.items];
   let folders = [...opts.folders];
   let webDocs = [...(opts.webDocs ?? [])];
-  const groupById = new Map((opts.webGroups ?? []).map((g) => [g.id, g]));
+  let docGroups = [...(opts.docGroups ?? [])];
+  let docGroupById = new Map(docGroups.map((g) => [g.id, g]));
+  let folderGroups = [...(opts.folderGroups ?? [])];
+  let folderGroupById = new Map(folderGroups.map((g) => [g.id, g]));
+  let webGroups = [...(opts.webGroups ?? [])];
+  let webGroupById = new Map(webGroups.map((g) => [g.id, g]));
+  let selectedGroupByTab: { files: string; folders: string; web: string } = {
+    files: GROUP_FILTER_ALL,
+    folders: GROUP_FILTER_ALL,
+    web: GROUP_FILTER_ALL,
+  };
+  let activeStrip: { el: HTMLElement; destroy: () => void } | null = null;
   let activeTab: "files" | "folders" | "web" =
     items.length === 0 && folders.length === 0 && webDocs.length > 0
       ? "web"
@@ -323,6 +422,10 @@ export function openRecentPopover(anchor: HTMLElement, opts: RecentPopoverOpts):
 
   headEl.append(tabsEl, clearBtn);
 
+  /* ---- Group Strip ---- */
+  const groupStripContainer = document.createElement("div");
+  groupStripContainer.className = "recent-pop-group-strip";
+
   /* ---- Search ---- */
   const searchWrap = document.createElement("div");
   searchWrap.className = "recent-pop-search";
@@ -359,7 +462,113 @@ export function openRecentPopover(anchor: HTMLElement, opts: RecentPopoverOpts):
 
   footEl.append(footLeft, footRight);
 
-  pop.append(headEl, searchWrap, listEl, footEl);
+  pop.append(headEl, groupStripContainer, searchWrap, listEl, footEl);
+
+  const groupsForScope = (scope: "files" | "folders" | "web"): WebDocGroup[] =>
+    scope === "files" ? docGroups : scope === "folders" ? folderGroups : webGroups;
+
+  const applyGroups = (scope: "files" | "folders" | "web", nextGroups: WebDocGroup[]): void => {
+    if (scope === "files") {
+      docGroups = [...nextGroups];
+      docGroupById = new Map(docGroups.map((g) => [g.id, g]));
+    } else if (scope === "folders") {
+      folderGroups = [...nextGroups];
+      folderGroupById = new Map(folderGroups.map((g) => [g.id, g]));
+    } else {
+      webGroups = [...nextGroups];
+      webGroupById = new Map(webGroups.map((g) => [g.id, g]));
+    }
+  };
+
+  const handleSetRecentGroup = async (path: string, groupId: string): Promise<void> => {
+    if (!opts.onSetRecentGroup) return;
+    try {
+      const nextItems = await opts.onSetRecentGroup(path, groupId);
+      if (pop.isConnected) {
+        items = [...nextItems];
+        render();
+      }
+    } catch {
+      /* caller handles errors */
+    }
+  };
+
+  const handleSetRecentFolderGroup = async (path: string, groupId: string): Promise<void> => {
+    if (!opts.onSetRecentFolderGroup) return;
+    try {
+      const nextFolders = await opts.onSetRecentFolderGroup(path, groupId);
+      if (pop.isConnected) {
+        folders = [...nextFolders];
+        render();
+      }
+    } catch {
+      /* caller handles errors */
+    }
+  };
+
+  const handleCreateGroup = async (scope: "files" | "folders" | "web"): Promise<void> => {
+    if (!opts.onCreateGroup) return;
+    try {
+      const next = await opts.onCreateGroup(scope);
+      if (Array.isArray(next) && pop.isConnected) {
+        applyGroups(scope, next);
+        render();
+      }
+    } catch {
+      /* caller handles errors */
+    }
+  };
+
+  const handleRenameGroup = async (
+    scope: "files" | "folders" | "web",
+    group: WebDocGroup
+  ): Promise<void> => {
+    if (!opts.onRenameGroup) return;
+    try {
+      const next = await opts.onRenameGroup(scope, group);
+      if (Array.isArray(next) && pop.isConnected) {
+        applyGroups(scope, next);
+        render();
+      }
+    } catch {
+      /* caller handles errors */
+    }
+  };
+
+  const handleRecolorGroup = async (
+    scope: "files" | "folders" | "web",
+    group: WebDocGroup,
+    color: WebGroupColor
+  ): Promise<void> => {
+    if (!opts.onRecolorGroup) return;
+    try {
+      const next = await opts.onRecolorGroup(scope, group, color);
+      if (Array.isArray(next) && pop.isConnected) {
+        applyGroups(scope, next);
+        render();
+      }
+    } catch {
+      /* caller handles errors */
+    }
+  };
+
+  const handleDeleteGroup = async (
+    scope: "files" | "folders" | "web",
+    group: WebDocGroup
+  ): Promise<void> => {
+    if (!opts.onDeleteGroup) return;
+    try {
+      const res = await opts.onDeleteGroup(scope, group);
+      if (res && pop.isConnected) {
+        applyGroups(scope, res.groups);
+        if (res.items) items = [...res.items];
+        if (res.folders) folders = [...res.folders];
+        render();
+      }
+    } catch {
+      /* caller handles errors */
+    }
+  };
 
   const activeItems = (): Array<RecentItem | RecentFolder | WebDocItem> =>
     activeTab === "files" ? items : activeTab === "folders" ? folders : webDocs;
@@ -367,14 +576,44 @@ export function openRecentPopover(anchor: HTMLElement, opts: RecentPopoverOpts):
   const getFiltered = (): Array<RecentItem | RecentFolder | WebDocItem> => {
     const q = query.trim().toLowerCase();
     if (activeTab === "web") {
-      if (!q) return webDocs;
-      return webDocs.filter((it) => matchesWebDocQuery(it, q, groupById));
+      const effectiveGroup = resolveEffectiveGroupFilter(
+        selectedGroupByTab.web,
+        webGroups
+      );
+      const grouped = filterItemsByGroup(webDocs, effectiveGroup, webGroups);
+      if (!q) return grouped;
+      return grouped.filter((it) => matchesWebDocQuery(it, q, webGroupById));
     }
-    const list = activeTab === "files" ? items : folders;
-    if (!q) return list;
-    return list.filter(
-      (it) => it.name.toLowerCase().includes(q) || it.path.toLowerCase().includes(q)
+    if (activeTab === "files") {
+      const effectiveGroup = resolveEffectiveGroupFilter(
+        selectedGroupByTab.files,
+        docGroups
+      );
+      const grouped = filterItemsByGroup(items, effectiveGroup, docGroups);
+      if (!q) return grouped;
+      return grouped.filter((it) => {
+        const groupName = it.groupId ? (docGroupById.get(it.groupId)?.name ?? "") : "";
+        return (
+          it.name.toLowerCase().includes(q) ||
+          it.path.toLowerCase().includes(q) ||
+          groupName.toLowerCase().includes(q)
+        );
+      });
+    }
+    const effectiveGroup = resolveEffectiveGroupFilter(
+      selectedGroupByTab.folders,
+      folderGroups
     );
+    const grouped = filterItemsByGroup(folders, effectiveGroup, folderGroups);
+    if (!q) return grouped;
+    return grouped.filter((it) => {
+      const groupName = it.groupId ? (folderGroupById.get(it.groupId)?.name ?? "") : "";
+      return (
+        it.name.toLowerCase().includes(q) ||
+        it.path.toLowerCase().includes(q) ||
+        groupName.toLowerCase().includes(q)
+      );
+    });
   };
 
   const updateSelected = (nextIdx: number, scroll: boolean): void => {
@@ -491,10 +730,51 @@ export function openRecentPopover(anchor: HTMLElement, opts: RecentPopoverOpts):
     webTab.btn.setAttribute("aria-selected", String(isWeb));
     webTab.countEl.textContent = String(webDocs.length);
 
+    activeStrip?.destroy();
+    activeStrip = null;
+    groupStripContainer.innerHTML = "";
+
+    const tabKey = activeTab;
+    const activeGroups = groupsForScope(tabKey);
+    if (list.length > 0 || activeGroups.length > 0) {
+      const effectiveGroup = resolveEffectiveGroupFilter(
+        selectedGroupByTab[tabKey],
+        activeGroups
+      );
+      selectedGroupByTab[tabKey] = effectiveGroup;
+      activeStrip = createGroupStrip({
+        groups: activeGroups,
+        items: list as Array<{ groupId?: string }>,
+        selectedGroupId: effectiveGroup,
+        compact: true,
+        onSelect: (gid) => {
+          selectedGroupByTab[tabKey] = gid;
+          selectedIdx = 0;
+          render();
+        },
+        onCreateGroup: opts.onCreateGroup
+          ? () => void handleCreateGroup(tabKey)
+          : undefined,
+        onRenameGroup: opts.onRenameGroup
+          ? (g) => void handleRenameGroup(tabKey, g)
+          : undefined,
+        onRecolorGroup: opts.onRecolorGroup
+          ? (g, c) => void handleRecolorGroup(tabKey, g, c)
+          : undefined,
+        onDeleteGroup: opts.onDeleteGroup
+          ? (g) => void handleDeleteGroup(tabKey, g)
+          : undefined,
+      });
+      groupStripContainer.appendChild(activeStrip.el);
+      setHidden(groupStripContainer, false);
+    } else {
+      setHidden(groupStripContainer, true);
+    }
+
     const searchPlaceholder = isFiles
-      ? "搜索文件名或路径…"
+      ? "搜索文件名、路径或分组…"
       : isFolders
-        ? "搜索文件夹名或路径…"
+        ? "搜索文件夹名、路径或分组…"
         : "搜索标题、别名、标签、分组或链接…";
     searchInput.placeholder = searchPlaceholder;
     searchInput.setAttribute("aria-label", searchPlaceholder.replace("…", ""));
@@ -515,6 +795,11 @@ export function openRecentPopover(anchor: HTMLElement, opts: RecentPopoverOpts):
     setHidden(footEl, list.length === 0);
 
     currentFiltered = getFiltered();
+    if (currentFiltered.length > 0 && selectedIdx >= currentFiltered.length) {
+      selectedIdx = currentFiltered.length - 1;
+    } else if (currentFiltered.length === 0) {
+      selectedIdx = 0;
+    }
     listEl.innerHTML = "";
     rowEls = [];
 
@@ -553,11 +838,16 @@ export function openRecentPopover(anchor: HTMLElement, opts: RecentPopoverOpts):
 
       const emptyTitle = document.createElement("div");
       emptyTitle.className = "recent-empty-title";
-      emptyTitle.textContent = isFiles
-        ? "未找到匹配的历史文件"
-        : isFolders
-          ? "未找到匹配的历史文件夹"
-          : "未找到匹配的网页";
+      const hasGroupFilter = selectedGroupByTab[activeTab] !== GROUP_FILTER_ALL;
+      if (hasGroupFilter && query.trim() === "") {
+        emptyTitle.textContent = "该分组下暂无记录";
+      } else {
+        emptyTitle.textContent = isFiles
+          ? "未找到匹配的历史文件"
+          : isFolders
+            ? "未找到匹配的历史文件夹"
+            : "未找到匹配的网页";
+      }
 
       empty.appendChild(emptyTitle);
       listEl.appendChild(empty);
@@ -573,11 +863,55 @@ export function openRecentPopover(anchor: HTMLElement, opts: RecentPopoverOpts):
         ? (() => {
             const item = entry as RecentItem;
             const kind = badgeKind(item.kind, item.name);
+            const group = item.groupId ? docGroupById.get(item.groupId) : undefined;
+            const onContextMenu = opts.onSetRecentGroup
+              ? (e: MouseEvent): void => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  const menuItems: MenuItem[] = [
+                    {
+                      label: "打开文件",
+                      icon: ICONS.file,
+                      onSelect: () => opts.onOpen(item.path),
+                    },
+                  ];
+                  if (opts.onReveal) {
+                    menuItems.push({
+                      label: "打开文件所在位置",
+                      icon: ICONS.reveal,
+                      onSelect: () => opts.onReveal?.(item.path),
+                    });
+                  }
+                  menuItems.push(
+                    {
+                      label: "归类到分组",
+                      icon: ICONS.tag,
+                      children: buildDocGroupSubmenuItems(
+                        item.groupId,
+                        docGroups,
+                        (gid) => void handleSetRecentGroup(item.path, gid),
+                        opts.onCreateGroup
+                          ? () => void handleCreateGroup("files")
+                          : undefined
+                      ),
+                    },
+                    { type: "sep" },
+                    {
+                      label: "从历史中移除",
+                      icon: ICONS.trash,
+                      danger: true,
+                      onSelect: () => void removeEntry(item.path),
+                    }
+                  );
+                  openMenu({ x: e.clientX, y: e.clientY }, menuItems);
+                }
+              : undefined;
             return makePopoverRowBase({
               iconClass: kind,
               iconSvg: iconForBadgeKind(kind),
               name: item.name,
               path: item.path,
+              group,
               openedAt: item.openedAt,
               isCurrent: Boolean(opts.currentPath && item.path === opts.currentPath),
               isOpen: opts.openPaths?.has(item.path),
@@ -589,16 +923,61 @@ export function openRecentPopover(anchor: HTMLElement, opts: RecentPopoverOpts):
               onRemove: () => removeEntry(item.path),
               onSelect: () => opts.onOpen(item.path),
               onFocusOrHover,
+              onContextMenu,
             });
           })()
         : isFolders
           ? (() => {
               const folder = entry as RecentFolder;
+              const group = folder.groupId ? folderGroupById.get(folder.groupId) : undefined;
+              const onContextMenu = opts.onSetRecentFolderGroup
+                ? (e: MouseEvent): void => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const menuItems: MenuItem[] = [
+                      {
+                        label: "打开文件夹",
+                        icon: ICONS.folderOpen,
+                        onSelect: () => opts.onOpenFolder(folder.path),
+                      },
+                    ];
+                    if (opts.onRevealFolder) {
+                      menuItems.push({
+                        label: "在 Finder 中显示",
+                        icon: ICONS.reveal,
+                        onSelect: () => opts.onRevealFolder?.(folder.path),
+                      });
+                    }
+                    menuItems.push(
+                      {
+                        label: "归类到分组",
+                        icon: ICONS.tag,
+                        children: buildDocGroupSubmenuItems(
+                          folder.groupId,
+                          folderGroups,
+                          (gid) => void handleSetRecentFolderGroup(folder.path, gid),
+                          opts.onCreateGroup
+                            ? () => void handleCreateGroup("folders")
+                            : undefined
+                        ),
+                      },
+                      { type: "sep" },
+                      {
+                        label: "从历史中移除",
+                        icon: ICONS.trash,
+                        danger: true,
+                        onSelect: () => void removeEntry(folder.path),
+                      }
+                    );
+                    openMenu({ x: e.clientX, y: e.clientY }, menuItems);
+                  }
+                : undefined;
               return makePopoverRowBase({
                 iconClass: "folder",
                 iconSvg: ICONS.folder,
                 name: folder.name,
                 path: folder.path,
+                group,
                 openedAt: folder.openedAt,
                 isCurrent: Boolean(
                   opts.currentFolderPath && folder.path === opts.currentFolderPath
@@ -613,15 +992,15 @@ export function openRecentPopover(anchor: HTMLElement, opts: RecentPopoverOpts):
                 onRemove: () => removeEntry(folder.path),
                 onSelect: () => opts.onOpenFolder(folder.path),
                 onFocusOrHover,
+                onContextMenu,
               });
             })()
           : (() => {
               const item = entry as WebDocItem;
               const provMeta = WEB_PROVIDERS[item.provider] ?? WEB_PROVIDERS.web;
-              const group = item.groupId ? groupById.get(item.groupId) : undefined;
+              const group = item.groupId ? webGroupById.get(item.groupId) : undefined;
               const host = formatWebUrlHost(item.url) || item.url;
               const subtitleParts = [
-                group?.name,
                 host,
                 item.tags.length > 0 ? item.tags.slice(0, 2).map((t) => `#${t}`).join(" ") : "",
               ].filter(Boolean);
@@ -638,6 +1017,7 @@ export function openRecentPopover(anchor: HTMLElement, opts: RecentPopoverOpts):
                 name: displayWebDocTitle(item),
                 path: item.url,
                 subtitle: subtitleParts.join(" · "),
+                group,
                 openedAt: item.lastVisitedAt,
                 isCurrent,
                 isOpen,
@@ -741,7 +1121,16 @@ export function openRecentPopover(anchor: HTMLElement, opts: RecentPopoverOpts):
   };
 
   render();
-  openPopover(anchor, pop, { gap: 6, tag: "recent", onKey, onClose: opts.onClose });
+  openPopover(anchor, pop, {
+    gap: 6,
+    tag: "recent",
+    onKey,
+    onClose: () => {
+      activeStrip?.destroy();
+      activeStrip = null;
+      opts.onClose?.();
+    },
+  });
 
   if (activeItems().length >= 4) {
     searchInput.focus();

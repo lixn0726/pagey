@@ -6,7 +6,7 @@ import type {
   WebProvider,
 } from "./api";
 import { formatRelativeTime } from "./recent";
-import { ICONS, mountModal, openMenu, type MenuItem } from "./ui";
+import { ICONS, attachHoverMarquee, mountModal, openMenu, type MenuItem } from "./ui";
 import {
   WEB_GROUP_COLORS,
   WEB_PROVIDERS,
@@ -70,7 +70,7 @@ function makeSidebarIconBtn(
   return btn;
 }
 
-function openGroupPromptModal(opts: {
+export function openGroupPromptModal(opts: {
   title: string;
   confirmLabel: string;
   initialName?: string;
@@ -1589,6 +1589,10 @@ export function openWebDocEditModal(opts: OpenWebDocEditModalOpts): void {
   infoText.append(originTitle, originHost);
   infoBox.append(originBadge, infoText);
 
+  const titleMarquee = attachHoverMarquee(originTitle, { hoverTarget: infoBox });
+  const hostMarquee = attachHoverMarquee(originHost, { hoverTarget: infoBox });
+  originHost.title = item.url;
+
   const aliasField = document.createElement("div");
   aliasField.className = "modal-field";
   const aliasLabel = document.createElement("label");
@@ -1748,7 +1752,11 @@ export function openWebDocEditModal(opts: OpenWebDocEditModalOpts): void {
   const modal = mountModal(card, {
     ariaLabel: "归类与编辑网页",
     onEscape: () => groupField.handleEscape(),
-    onClose: () => groupField.destroy(),
+    onClose: () => {
+      titleMarquee.destroy();
+      hostMarquee.destroy();
+      groupField.destroy();
+    },
     onKey: (e) => {
       if (e.isComposing || e.keyCode === 229) return;
       if (e.key === "Enter" && document.activeElement !== cancelBtn) {
@@ -1777,6 +1785,8 @@ export function openWebDocEditModal(opts: OpenWebDocEditModalOpts): void {
   cancelBtn.onclick = modal.close;
   saveBtn.onclick = () => void submit();
 
+  titleMarquee.refresh();
+  hostMarquee.refresh();
   aliasInput.focus();
   aliasInput.select();
 }

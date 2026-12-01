@@ -67,6 +67,7 @@ export interface DocxHandle extends FindTarget {
   insertTable(rows?: number, cols?: number): void;
   tableOp(op: "addRow" | "addCol" | "delRow" | "delCol" | "delTable"): void;
   setPainterCursor(active: boolean): void;
+  appendBlocks(newBlocks: Block[]): { undo: () => void };
   undo(): void;
   redo(): void;
   selectAll(): void;
@@ -2490,10 +2491,7 @@ export function mountDocx(
     emitSelectionState();
   }
 
-  function scrollToBlock(blockIndex: number): void {
-    const target = el.children[blockIndex];
-    if (!(target instanceof HTMLElement)) return;
-    target.scrollIntoView({ behavior: "smooth", block: "center" });
+  function triggerFlash(target: HTMLElement): void {
     if (flashEl) {
       flashEl.classList.remove("docx-flash");
     }
@@ -2506,6 +2504,66 @@ export function mountDocx(
       target.classList.remove("docx-flash");
       if (flashEl === target) flashEl = null;
     }, 1200);
+  }
+
+  function appendBlocks(newBlocks: Block[]): { undo: () => void } {
+    if (destroyed || newBlocks.length === 0) return { undo: () => {} };
+
+    let replacedBlank = false;
+    if (el.children.length === 1) {
+      const firstChild = el.firstElementChild;
+      if (
+        firstChild &&
+        firstChild.tagName !== "TABLE" &&
+        !isHrBlock(firstChild) &&
+        (firstChild.textContent ?? "").replace(/\u200B/g, "").trim() === ""
+      ) {
+        firstChild.remove();
+        replacedBlank = true;
+      }
+    }
+
+    const appended: HTMLElement[] = [];
+    const frag = document.createDocumentFragment();
+    for (const b of newBlocks) {
+      const node = renderBlock(b);
+      appended.push(node);
+      frag.appendChild(node);
+    }
+    el.appendChild(frag);
+
+    hooks.onMutate();
+    emitStats();
+    emitOutline();
+
+    wrap.scrollTop = wrap.scrollHeight;
+    if (appended[0]) {
+      triggerFlash(appended[0]);
+    }
+
+    return {
+      undo: () => {
+        if (destroyed) return;
+        for (const node of appended) {
+          if (node.parentElement === el) {
+            node.remove();
+          }
+        }
+        if (el.children.length === 0 || (replacedBlank && el.children.length === 0)) {
+          el.appendChild(document.createElement("p"));
+        }
+        hooks.onMutate();
+        emitStats();
+        emitOutline();
+      },
+    };
+  }
+
+  function scrollToBlock(blockIndex: number): void {
+    const target = el.children[blockIndex];
+    if (!(target instanceof HTMLElement)) return;
+    target.scrollIntoView({ behavior: "smooth", block: "center" });
+    triggerFlash(target);
   }
 
   function focus(): void {
@@ -2693,6 +2751,7 @@ export function mountDocx(
     insertTable,
     tableOp,
     setPainterCursor,
+    appendBlocks,
     undo,
     redo,
     selectAll,

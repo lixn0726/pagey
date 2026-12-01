@@ -1,11 +1,16 @@
 package server
 
 import (
+	"crypto/rand"
+	"crypto/sha1"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"log"
 	"math"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -21,7 +26,9 @@ const (
 	minMdWidth                     = 40
 	maxMdWidth                     = 100
 	maxRecentItems                 = 20
+	maxGroupedRecentItems          = 200
 	maxRecentFolders               = 15
+	maxGroupedRecentFolders        = 200
 	minSidebarWidth                = 180
 	maxSidebarWidth                = 480
 	defaultWebHistoryRetentionDays = 7
@@ -29,12 +36,22 @@ const (
 	legacyConfigDirName            = "goffice"
 )
 
+// RecentDocGroup organizes local recent documents into user-defined folders/groups.
+type RecentDocGroup struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Color     string `json:"color,omitempty"`
+	CreatedAt int64  `json:"createdAt"`
+	Order     int    `json:"order"`
+}
+
 // RecentItem records a recently opened or saved document.
 type RecentItem struct {
 	Path     string `json:"path"`
 	Name     string `json:"name"`
 	Kind     string `json:"kind"`
 	OpenedAt int64  `json:"openedAt"`
+	GroupID  string `json:"groupId,omitempty"`
 }
 
 // RecentFolder records a recently opened folder.
@@ -42,26 +59,32 @@ type RecentFolder struct {
 	Path     string `json:"path"`
 	Name     string `json:"name"`
 	OpenedAt int64  `json:"openedAt"`
+	GroupID  string `json:"groupId,omitempty"`
 }
 
 // Prefs holds persisted user preferences and recent files.
 type Prefs struct {
-	Theme                   string         `json:"theme"`                             // "system" | "light" | "dark"
-	Zoom                    int            `json:"zoom"`                              // 75..150, default 100
-	ToolbarPos              string         `json:"toolbarPos,omitempty"`              // "top" | "bottom" | "left" | "right"
-	MdBg                    string         `json:"mdBg,omitempty"`                    // "" | "default" | "warm" | "sage" | "sepia" | "mist" | "ink" | "#rrggbb"
-	MdWidth                 int            `json:"mdWidth,omitempty"`                 // 0 (default 1180px) or 40..100 (percent)
-	UiStyle                 string         `json:"uiStyle,omitempty"`                 // "" | "macos" | "ascii"
-	UiFont                  string         `json:"uiFont,omitempty"`                  // custom UI font family
-	MonoFont                string         `json:"monoFont,omitempty"`                // custom monospace font family
-	BgOpacity               float64        `json:"bgOpacity,omitempty"`               // 0 (opaque) or 0.45..0.99
-	BgImage                 string         `json:"bgImage,omitempty"`                 // filename inside prefs dir
-	BgImageOpacity          float64        `json:"bgImageOpacity,omitempty"`          // 0 (unset) or 0.05..1.0
-	Recent                  []RecentItem   `json:"recent"`                            // never nil in JSON (use []RecentItem{})
-	RecentFolders           []RecentFolder `json:"recentFolders"`                     // never nil in JSON (use []RecentFolder{})
-	SidebarSide             string         `json:"sidebarSide,omitempty"`             // "" | "left" | "right"
+	Theme                   string           `json:"theme"`                             // "system" | "light" | "dark"
+	Zoom                    int              `json:"zoom"`                              // 75..150, default 100
+	ToolbarPos              string           `json:"toolbarPos,omitempty"`              // "top" | "bottom" | "left" | "right"
+	MdBg                    string           `json:"mdBg,omitempty"`                    // "" | "default" | "warm" | "sage" | "sepia" | "mist" | "ink" | "#rrggbb"
+	MdWidth                 int              `json:"mdWidth,omitempty"`                 // 0 (default 1180px) or 40..100 (percent)
+	UiStyle                 string           `json:"uiStyle,omitempty"`                 // "" | "macos" | "ascii"
+	UiFont                  string           `json:"uiFont,omitempty"`                  // custom UI font family
+	MonoFont                string           `json:"monoFont,omitempty"`                // custom monospace font family
+	BgOpacity               float64          `json:"bgOpacity,omitempty"`               // 0 (opaque) or 0.45..0.99
+	BgImage                 string           `json:"bgImage,omitempty"`                 // filename inside prefs dir
+	BgImageOpacity          float64          `json:"bgImageOpacity,omitempty"`          // 0 (unset) or 0.05..1.0
+	Recent                  []RecentItem     `json:"recent"`                            // never nil in JSON (use []RecentItem{})
+	RecentGroups            []RecentDocGroup `json:"recentGroups"`                      // never nil in JSON (use []RecentDocGroup{})
+	RecentFolders           []RecentFolder   `json:"recentFolders"`                     // never nil in JSON (use []RecentFolder{})
+	RecentFolderGroups      []RecentDocGroup `json:"recentFolderGroups"`                // never nil in JSON (use []RecentDocGroup{})
+	SidebarSide             string           `json:"sidebarSide,omitempty"`             // "" | "left" | "right"
 	SidebarWidth            int            `json:"sidebarWidth,omitempty"`            // 0 (default 248) or 180..480
 	WebHistoryRetentionDays int            `json:"webHistoryRetentionDays,omitempty"` // 3 or 7, default 7
+	ExcerptBookPath         string         `json:"excerptBookPath,omitempty"`         // custom excerpt target file path
+	DefaultExcerptBookPath  string         `json:"defaultExcerptBookPath,omitempty"`  // computed read-only default path
+	ExcerptPlainText        bool           `json:"excerptPlainText,omitempty"`        // true = plain text excerpt mode
 }
 
 // PrefsPatch specifies optional fields to update via PrefsStore.UpdatePatch.
@@ -80,6 +103,8 @@ type PrefsPatch struct {
 	SidebarSide             *string
 	SidebarWidth            *int
 	WebHistoryRetentionDays *int
+	ExcerptBookPath         *string
+	ExcerptPlainText        *bool
 }
 
 // PrefsStore manages concurrency-safe read/write access to Prefs on disk.
@@ -231,6 +256,23 @@ func validWebHistoryRetentionDays(days int) bool {
 	return days == 3 || days == 7
 }
 
+func normalizeExcerptBookPath(p string) (string, bool) {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return "", true
+	}
+	if !filepath.IsAbs(p) {
+		return "", false
+	}
+	clean := filepath.Clean(p)
+	switch strings.ToLower(filepath.Ext(clean)) {
+	case ".md", ".markdown", ".txt", ".docx":
+		return clean, true
+	default:
+		return "", false
+	}
+}
+
 func normalizeFontName(s string) (string, bool) {
 	s = strings.TrimSpace(s)
 	if s == "" {
@@ -309,6 +351,151 @@ func isHexColor(s string) bool {
 	return true
 }
 
+func newPrefGroupID(prefix, name string) string {
+	var b [6]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		return prefix + hex.EncodeToString(b[:])
+	}
+	sum := sha1.Sum([]byte(fmt.Sprintf("%s-%d", name, time.Now().UnixNano())))
+	return prefix + hex.EncodeToString(sum[:])[:12]
+}
+
+func findPrefGroupIndex(groups []RecentDocGroup, id string) int {
+	for i, g := range groups {
+		if g.ID == id {
+			return i
+		}
+	}
+	return -1
+}
+
+func createPrefGroup(groups *[]RecentDocGroup, prefix, name, color string) (RecentDocGroup, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return RecentDocGroup{}, ErrInvalidGroup
+	}
+	color = strings.TrimSpace(color)
+	if !validGroupColor(color) {
+		return RecentDocGroup{}, ErrInvalidColor
+	}
+
+	maxOrder := -1
+	for _, g := range *groups {
+		if strings.EqualFold(g.Name, name) {
+			return RecentDocGroup{}, ErrGroupExists
+		}
+		if g.Order > maxOrder {
+			maxOrder = g.Order
+		}
+	}
+	grp := RecentDocGroup{
+		ID:        newPrefGroupID(prefix, name),
+		Name:      name,
+		Color:     color,
+		CreatedAt: time.Now().UnixMilli(),
+		Order:     maxOrder + 1,
+	}
+	*groups = append(*groups, grp)
+	return grp, nil
+}
+
+func updatePrefGroup(groups *[]RecentDocGroup, id string, name, color *string) (RecentDocGroup, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return RecentDocGroup{}, ErrGroupNotFound
+	}
+	idx := findPrefGroupIndex(*groups, id)
+	if idx < 0 {
+		return RecentDocGroup{}, ErrGroupNotFound
+	}
+
+	grp := (*groups)[idx]
+	if name != nil {
+		trimmed := strings.TrimSpace(*name)
+		if trimmed == "" {
+			return RecentDocGroup{}, ErrInvalidGroup
+		}
+		for i, g := range *groups {
+			if i != idx && strings.EqualFold(g.Name, trimmed) {
+				return RecentDocGroup{}, ErrGroupExists
+			}
+		}
+		grp.Name = trimmed
+	}
+	if color != nil {
+		c := strings.TrimSpace(*color)
+		if !validGroupColor(c) {
+			return RecentDocGroup{}, ErrInvalidColor
+		}
+		grp.Color = c
+	}
+
+	(*groups)[idx] = grp
+	return grp, nil
+}
+
+func deletePrefGroup(groups *[]RecentDocGroup, id string) error {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return ErrGroupNotFound
+	}
+	idx := findPrefGroupIndex(*groups, id)
+	if idx < 0 {
+		return ErrGroupNotFound
+	}
+	*groups = append((*groups)[:idx], (*groups)[idx+1:]...)
+	return nil
+}
+
+func validGroupIDSet(groups []RecentDocGroup) map[string]struct{} {
+	ids := make(map[string]struct{}, len(groups))
+	for _, g := range groups {
+		ids[g.ID] = struct{}{}
+	}
+	return ids
+}
+
+func sortRecentGroups(groups []RecentDocGroup) {
+	sort.SliceStable(groups, func(i, j int) bool {
+		if groups[i].Order != groups[j].Order {
+			return groups[i].Order < groups[j].Order
+		}
+		if groups[i].CreatedAt != groups[j].CreatedAt {
+			return groups[i].CreatedAt < groups[j].CreatedAt
+		}
+		return groups[i].ID < groups[j].ID
+	})
+}
+
+func normalizeRecentGroups(groups []RecentDocGroup) []RecentDocGroup {
+	if len(groups) == 0 {
+		return []RecentDocGroup{}
+	}
+	seenID := make(map[string]struct{}, len(groups))
+	out := make([]RecentDocGroup, 0, len(groups))
+	for _, g := range groups {
+		g.ID = strings.TrimSpace(g.ID)
+		g.Name = strings.TrimSpace(g.Name)
+		g.Color = strings.TrimSpace(g.Color)
+		if g.ID == "" || g.Name == "" {
+			continue
+		}
+		if _, dup := seenID[g.ID]; dup {
+			continue
+		}
+		seenID[g.ID] = struct{}{}
+		if !validGroupColor(g.Color) {
+			g.Color = ""
+		}
+		out = append(out, g)
+	}
+	sortRecentGroups(out)
+	for i := range out {
+		out[i].Order = i
+	}
+	return out
+}
+
 func normalizePrefs(p *Prefs) {
 	if !validTheme(p.Theme) {
 		p.Theme = defaultTheme
@@ -325,15 +512,37 @@ func normalizePrefs(p *Prefs) {
 	p.BgOpacity = normalizeBgOpacity(p.BgOpacity)
 	p.BgImage = normalizeBgImageName(p.BgImage)
 	p.BgImageOpacity = normalizeBgImageOpacity(p.BgImageOpacity)
+	p.RecentGroups = normalizeRecentGroups(p.RecentGroups)
 	if p.Recent == nil {
 		p.Recent = []RecentItem{}
 	}
+	validGroupIDs := validGroupIDSet(p.RecentGroups)
+	for i := range p.Recent {
+		gid := strings.TrimSpace(p.Recent[i].GroupID)
+		if _, ok := validGroupIDs[gid]; !ok {
+			p.Recent[i].GroupID = ""
+		} else {
+			p.Recent[i].GroupID = gid
+		}
+	}
+	p.RecentFolderGroups = normalizeRecentGroups(p.RecentFolderGroups)
 	if p.RecentFolders == nil {
 		p.RecentFolders = []RecentFolder{}
+	}
+	validFolderGroupIDs := validGroupIDSet(p.RecentFolderGroups)
+	for i := range p.RecentFolders {
+		gid := strings.TrimSpace(p.RecentFolders[i].GroupID)
+		if _, ok := validFolderGroupIDs[gid]; !ok {
+			p.RecentFolders[i].GroupID = ""
+		} else {
+			p.RecentFolders[i].GroupID = gid
+		}
 	}
 	p.SidebarSide, _ = normalizeSidebarSide(p.SidebarSide)
 	p.SidebarWidth = normalizeSidebarWidth(p.SidebarWidth)
 	p.WebHistoryRetentionDays = normalizeWebHistoryRetentionDays(p.WebHistoryRetentionDays)
+	p.ExcerptBookPath, _ = normalizeExcerptBookPath(p.ExcerptBookPath)
+	p.DefaultExcerptBookPath = ""
 }
 
 // Dir returns the directory holding the persisted prefs file, or "" if unbacked.
@@ -342,6 +551,23 @@ func (s *PrefsStore) Dir() string {
 		return ""
 	}
 	return filepath.Dir(s.filePath)
+}
+
+func (s *PrefsStore) defaultExcerptBookPathLocked() string {
+	if s == nil || s.filePath == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(s.filePath), "摘抄本.md")
+}
+
+// DefaultExcerptBookPath returns the default excerpt book path inside the prefs directory, or "" if unbacked.
+func (s *PrefsStore) DefaultExcerptBookPath() string {
+	if s == nil {
+		return ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.defaultExcerptBookPathLocked()
 }
 
 // DefaultInitialBgOpacity reads the default prefs file without pruning recents
@@ -391,7 +617,9 @@ func newPrefsStore(path string) *PrefsStore {
 			Theme:                   defaultTheme,
 			Zoom:                    defaultZoom,
 			Recent:                  []RecentItem{},
+			RecentGroups:            []RecentDocGroup{},
 			RecentFolders:           []RecentFolder{},
+			RecentFolderGroups:      []RecentDocGroup{},
 			WebHistoryRetentionDays: defaultWebHistoryRetentionDays,
 		},
 	}
@@ -622,6 +850,14 @@ func (s *PrefsStore) UpdatePatch(patch PrefsPatch) Prefs {
 	if patch.WebHistoryRetentionDays != nil && validWebHistoryRetentionDays(*patch.WebHistoryRetentionDays) {
 		s.data.WebHistoryRetentionDays = *patch.WebHistoryRetentionDays
 	}
+	if patch.ExcerptBookPath != nil {
+		if norm, ok := normalizeExcerptBookPath(*patch.ExcerptBookPath); ok {
+			s.data.ExcerptBookPath = norm
+		}
+	}
+	if patch.ExcerptPlainText != nil {
+		s.data.ExcerptPlainText = *patch.ExcerptPlainText
+	}
 	s.persistLocked()
 	return s.copyLocked()
 }
@@ -634,7 +870,30 @@ func (s *PrefsStore) Update(theme *string, zoom *int) Prefs {
 	})
 }
 
-// AddRecent records doc at the top of Recent (deduped by Path, capped at 20)
+func capRecentItems(items []RecentItem) []RecentItem {
+	kept := make([]RecentItem, 0, len(items))
+	grouped := 0
+	ungrouped := 0
+	for _, item := range items {
+		if item.GroupID != "" {
+			if grouped >= maxGroupedRecentItems {
+				continue
+			}
+			grouped++
+			kept = append(kept, item)
+			continue
+		}
+		if ungrouped >= maxRecentItems {
+			continue
+		}
+		ungrouped++
+		kept = append(kept, item)
+	}
+	return kept
+}
+
+// AddRecent records doc at the top of Recent (deduped by Path, preserving any
+// GroupID, capped at maxRecentItems ungrouped and maxGroupedRecentItems grouped)
 // and persists the updated preferences.
 func (s *PrefsStore) AddRecent(doc *office.Doc) {
 	if s == nil || doc == nil || doc.Path == "" {
@@ -644,24 +903,186 @@ func (s *PrefsStore) AddRecent(doc *office.Doc) {
 	defer s.mu.Unlock()
 	s.reloadLocked()
 
+	existingGroupID := ""
+	for _, item := range s.data.Recent {
+		if item.Path == doc.Path {
+			existingGroupID = item.GroupID
+			break
+		}
+	}
+
 	recent := make([]RecentItem, 0, len(s.data.Recent)+1)
 	recent = append(recent, RecentItem{
 		Path:     doc.Path,
 		Name:     doc.Name,
 		Kind:     doc.Kind,
 		OpenedAt: time.Now().UnixMilli(),
+		GroupID:  existingGroupID,
 	})
 	for _, item := range s.data.Recent {
 		if item.Path == doc.Path {
 			continue
 		}
 		recent = append(recent, item)
-		if len(recent) >= maxRecentItems {
-			break
+	}
+	s.data.Recent = capRecentItems(recent)
+	s.persistLocked()
+}
+
+func (s *PrefsStore) hasRecent(path string) bool {
+	if s == nil || path == "" {
+		return false
+	}
+	clean := filepath.Clean(path)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.reloadLocked()
+	for _, item := range s.data.Recent {
+		if item.Path == clean {
+			return true
 		}
 	}
-	s.data.Recent = recent
+	return false
+}
+
+// SetRecentGroup updates the GroupID of the recent item matching path, or
+// prepends fallback with groupID if not yet in Recent.
+func (s *PrefsStore) SetRecentGroup(path, groupID string, fallback *office.Doc) Prefs {
+	if s == nil {
+		return Prefs{}
+	}
+	path = strings.TrimSpace(path)
+	groupID = strings.TrimSpace(groupID)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.reloadLocked()
+	if path == "" {
+		return s.copyLocked()
+	}
+	path = filepath.Clean(path)
+
+	for i := range s.data.Recent {
+		if s.data.Recent[i].Path == path {
+			s.data.Recent[i].GroupID = groupID
+			s.data.Recent = capRecentItems(s.data.Recent)
+			s.persistLocked()
+			return s.copyLocked()
+		}
+	}
+
+	if fallback != nil && filepath.Clean(fallback.Path) == path {
+		name := fallback.Name
+		if name == "" {
+			name = filepath.Base(path)
+		}
+		recent := make([]RecentItem, 0, len(s.data.Recent)+1)
+		recent = append(recent, RecentItem{
+			Path:     path,
+			Name:     name,
+			Kind:     fallback.Kind,
+			OpenedAt: time.Now().UnixMilli(),
+			GroupID:  groupID,
+		})
+		recent = append(recent, s.data.Recent...)
+		s.data.Recent = capRecentItems(recent)
+		s.persistLocked()
+	}
+	return s.copyLocked()
+}
+
+func (s *PrefsStore) hasGroup(groupsFn func(*Prefs) *[]RecentDocGroup, id string) bool {
+	if s == nil {
+		return false
+	}
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.reloadLocked()
+	return findPrefGroupIndex(*groupsFn(&s.data), id) >= 0
+}
+
+func (s *PrefsStore) createGroup(groupsFn func(*Prefs) *[]RecentDocGroup, prefix, name, color string) (RecentDocGroup, Prefs, error) {
+	if s == nil {
+		return RecentDocGroup{}, Prefs{}, ErrInvalidGroup
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.reloadLocked()
+
+	grp, err := createPrefGroup(groupsFn(&s.data), prefix, name, color)
+	if err != nil {
+		return RecentDocGroup{}, Prefs{}, err
+	}
 	s.persistLocked()
+	return grp, s.copyLocked(), nil
+}
+
+func (s *PrefsStore) updateGroup(groupsFn func(*Prefs) *[]RecentDocGroup, id string, name, color *string) (RecentDocGroup, Prefs, error) {
+	if s == nil {
+		return RecentDocGroup{}, Prefs{}, ErrGroupNotFound
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.reloadLocked()
+
+	grp, err := updatePrefGroup(groupsFn(&s.data), id, name, color)
+	if err != nil {
+		return RecentDocGroup{}, Prefs{}, err
+	}
+	s.persistLocked()
+	return grp, s.copyLocked(), nil
+}
+
+func recentGroupsPtr(p *Prefs) *[]RecentDocGroup {
+	return &p.RecentGroups
+}
+
+func recentFolderGroupsPtr(p *Prefs) *[]RecentDocGroup {
+	return &p.RecentFolderGroups
+}
+
+// HasRecentGroup reports whether a local document group with id exists.
+func (s *PrefsStore) HasRecentGroup(id string) bool {
+	return s.hasGroup(recentGroupsPtr, id)
+}
+
+// CreateRecentGroup creates a new local RecentDocGroup with a "dg-" ID.
+func (s *PrefsStore) CreateRecentGroup(name, color string) (RecentDocGroup, Prefs, error) {
+	return s.createGroup(recentGroupsPtr, "dg-", name, color)
+}
+
+// UpdateRecentGroup renames or recolors an existing RecentDocGroup.
+func (s *PrefsStore) UpdateRecentGroup(id string, name, color *string) (RecentDocGroup, Prefs, error) {
+	return s.updateGroup(recentGroupsPtr, id, name, color)
+}
+
+// DeleteRecentGroup removes a local group and clears GroupID on matching recent items.
+func (s *PrefsStore) DeleteRecentGroup(id string) (Prefs, error) {
+	if s == nil {
+		return Prefs{}, ErrGroupNotFound
+	}
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return Prefs{}, ErrGroupNotFound
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.reloadLocked()
+
+	if err := deletePrefGroup(&s.data.RecentGroups, id); err != nil {
+		return Prefs{}, err
+	}
+	for i := range s.data.Recent {
+		if s.data.Recent[i].GroupID == id {
+			s.data.Recent[i].GroupID = ""
+		}
+	}
+	s.persistLocked()
+	return s.copyLocked(), nil
 }
 
 // RemoveRecent deletes either all recent entries (when all is true) or entries
@@ -686,8 +1107,31 @@ func (s *PrefsStore) RemoveRecent(path string, all bool) Prefs {
 	return s.copyLocked()
 }
 
+func capRecentFolders(folders []RecentFolder) []RecentFolder {
+	kept := make([]RecentFolder, 0, len(folders))
+	grouped := 0
+	ungrouped := 0
+	for _, f := range folders {
+		if f.GroupID != "" {
+			if grouped >= maxGroupedRecentFolders {
+				continue
+			}
+			grouped++
+			kept = append(kept, f)
+			continue
+		}
+		if ungrouped >= maxRecentFolders {
+			continue
+		}
+		ungrouped++
+		kept = append(kept, f)
+	}
+	return kept
+}
+
 // AddRecentFolder records path at the top of RecentFolders (deduped by clean Path,
-// capped at maxRecentFolders) and persists the updated preferences.
+// preserving any GroupID, capped at maxRecentFolders ungrouped and
+// maxGroupedRecentFolders grouped) and persists the updated preferences.
 func (s *PrefsStore) AddRecentFolder(path string) {
 	if s == nil || path == "" {
 		return
@@ -699,23 +1143,126 @@ func (s *PrefsStore) AddRecentFolder(path string) {
 	defer s.mu.Unlock()
 	s.reloadLocked()
 
+	existingGroupID := ""
+	for _, f := range s.data.RecentFolders {
+		if f.Path == clean {
+			existingGroupID = f.GroupID
+			break
+		}
+	}
+
 	folders := make([]RecentFolder, 0, len(s.data.RecentFolders)+1)
 	folders = append(folders, RecentFolder{
 		Path:     clean,
 		Name:     name,
 		OpenedAt: time.Now().UnixMilli(),
+		GroupID:  existingGroupID,
 	})
 	for _, f := range s.data.RecentFolders {
 		if f.Path == clean {
 			continue
 		}
 		folders = append(folders, f)
-		if len(folders) >= maxRecentFolders {
-			break
+	}
+	s.data.RecentFolders = capRecentFolders(folders)
+	s.persistLocked()
+}
+
+func (s *PrefsStore) hasRecentFolder(path string) bool {
+	if s == nil || path == "" {
+		return false
+	}
+	clean := filepath.Clean(path)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.reloadLocked()
+	for _, f := range s.data.RecentFolders {
+		if f.Path == clean {
+			return true
 		}
 	}
-	s.data.RecentFolders = folders
+	return false
+}
+
+// SetRecentFolderGroup updates the GroupID of the recent folder matching path,
+// or prepends a new RecentFolder with groupID if absent.
+func (s *PrefsStore) SetRecentFolderGroup(path, groupID string) Prefs {
+	if s == nil {
+		return Prefs{}
+	}
+	path = strings.TrimSpace(path)
+	groupID = strings.TrimSpace(groupID)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.reloadLocked()
+	if path == "" {
+		return s.copyLocked()
+	}
+	clean := filepath.Clean(path)
+
+	for i := range s.data.RecentFolders {
+		if s.data.RecentFolders[i].Path == clean {
+			s.data.RecentFolders[i].GroupID = groupID
+			s.data.RecentFolders = capRecentFolders(s.data.RecentFolders)
+			s.persistLocked()
+			return s.copyLocked()
+		}
+	}
+
+	folders := make([]RecentFolder, 0, len(s.data.RecentFolders)+1)
+	folders = append(folders, RecentFolder{
+		Path:     clean,
+		Name:     filepath.Base(clean),
+		OpenedAt: time.Now().UnixMilli(),
+		GroupID:  groupID,
+	})
+	folders = append(folders, s.data.RecentFolders...)
+	s.data.RecentFolders = capRecentFolders(folders)
 	s.persistLocked()
+	return s.copyLocked()
+}
+
+// HasRecentFolderGroup reports whether a local folder group with id exists.
+func (s *PrefsStore) HasRecentFolderGroup(id string) bool {
+	return s.hasGroup(recentFolderGroupsPtr, id)
+}
+
+// CreateRecentFolderGroup creates a new local folder RecentDocGroup with an "fg-" ID.
+func (s *PrefsStore) CreateRecentFolderGroup(name, color string) (RecentDocGroup, Prefs, error) {
+	return s.createGroup(recentFolderGroupsPtr, "fg-", name, color)
+}
+
+// UpdateRecentFolderGroup renames or recolors an existing folder group.
+func (s *PrefsStore) UpdateRecentFolderGroup(id string, name, color *string) (RecentDocGroup, Prefs, error) {
+	return s.updateGroup(recentFolderGroupsPtr, id, name, color)
+}
+
+// DeleteRecentFolderGroup removes a folder group, clears GroupID on matching
+// recent folders, re-caps RecentFolders, and persists.
+func (s *PrefsStore) DeleteRecentFolderGroup(id string) (Prefs, error) {
+	if s == nil {
+		return Prefs{}, ErrGroupNotFound
+	}
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return Prefs{}, ErrGroupNotFound
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.reloadLocked()
+
+	if err := deletePrefGroup(&s.data.RecentFolderGroups, id); err != nil {
+		return Prefs{}, err
+	}
+	for i := range s.data.RecentFolders {
+		if s.data.RecentFolders[i].GroupID == id {
+			s.data.RecentFolders[i].GroupID = ""
+		}
+	}
+	s.data.RecentFolders = capRecentFolders(s.data.RecentFolders)
+	s.persistLocked()
+	return s.copyLocked(), nil
 }
 
 // RemoveRecentFolder deletes either all recent folder entries (when all is true)
@@ -790,8 +1337,14 @@ func (s *PrefsStore) RenameRecent(oldPath, newPath, newName string) {
 func (s *PrefsStore) copyLocked() Prefs {
 	recent := make([]RecentItem, len(s.data.Recent))
 	copy(recent, s.data.Recent)
+	recentGroups := make([]RecentDocGroup, len(s.data.RecentGroups))
+	copy(recentGroups, s.data.RecentGroups)
+	sortRecentGroups(recentGroups)
 	recentFolders := make([]RecentFolder, len(s.data.RecentFolders))
 	copy(recentFolders, s.data.RecentFolders)
+	recentFolderGroups := make([]RecentDocGroup, len(s.data.RecentFolderGroups))
+	copy(recentFolderGroups, s.data.RecentFolderGroups)
+	sortRecentGroups(recentFolderGroups)
 	return Prefs{
 		Theme:                   s.data.Theme,
 		Zoom:                    s.data.Zoom,
@@ -805,10 +1358,15 @@ func (s *PrefsStore) copyLocked() Prefs {
 		BgImage:                 s.data.BgImage,
 		BgImageOpacity:          s.data.BgImageOpacity,
 		Recent:                  recent,
+		RecentGroups:            recentGroups,
 		RecentFolders:           recentFolders,
+		RecentFolderGroups:      recentFolderGroups,
 		SidebarSide:             s.data.SidebarSide,
 		SidebarWidth:            s.data.SidebarWidth,
 		WebHistoryRetentionDays: s.data.WebHistoryRetentionDays,
+		ExcerptBookPath:         s.data.ExcerptBookPath,
+		DefaultExcerptBookPath:  s.defaultExcerptBookPathLocked(),
+		ExcerptPlainText:        s.data.ExcerptPlainText,
 	}
 }
 
@@ -824,10 +1382,18 @@ func (s *PrefsStore) persistLocked() {
 	if s.data.Recent == nil {
 		s.data.Recent = []RecentItem{}
 	}
+	if s.data.RecentGroups == nil {
+		s.data.RecentGroups = []RecentDocGroup{}
+	}
 	if s.data.RecentFolders == nil {
 		s.data.RecentFolders = []RecentFolder{}
 	}
-	b, err := json.MarshalIndent(s.data, "", "  ")
+	if s.data.RecentFolderGroups == nil {
+		s.data.RecentFolderGroups = []RecentDocGroup{}
+	}
+	persisted := s.data
+	persisted.DefaultExcerptBookPath = ""
+	b, err := json.MarshalIndent(persisted, "", "  ")
 	if err != nil {
 		log.Printf("goffice: marshal prefs: %v", err)
 		return

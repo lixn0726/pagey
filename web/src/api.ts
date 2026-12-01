@@ -98,12 +98,14 @@ export interface RecentItem {
   name: string;
   kind: string;
   openedAt: number;
+  groupId?: string;
 }
 
 export interface RecentFolder {
   path: string;
   name: string;
   openedAt: number;
+  groupId?: string;
 }
 
 export interface FolderEntry {
@@ -130,6 +132,8 @@ export interface Prefs {
   zoom: number;
   recent: RecentItem[];
   recentFolders: RecentFolder[];
+  recentGroups?: RecentDocGroup[];
+  recentFolderGroups?: RecentFolderGroup[];
   toolbarPos?: ToolbarPos;
   mdBg?: string;
   mdWidth?: number;
@@ -142,6 +146,9 @@ export interface Prefs {
   sidebarSide?: SidebarSide;
   sidebarWidth?: number;
   webHistoryRetentionDays?: WebHistoryRetentionDays;
+  excerptBookPath?: string;
+  defaultExcerptBookPath?: string;
+  excerptPlainText?: boolean;
 }
 
 export interface SaveResult {
@@ -278,6 +285,8 @@ export const setPrefs = (patch: {
   sidebarSide?: SidebarSide;
   sidebarWidth?: number;
   webHistoryRetentionDays?: WebHistoryRetentionDays;
+  excerptBookPath?: string;
+  excerptPlainText?: boolean;
 }) => post<Prefs>("/api/prefs", patch);
 
 export const listFonts = () => req<{ fonts: string[] }>("/api/fonts");
@@ -299,6 +308,22 @@ export const bgImageUrl = (version: string): string =>
 export const removeRecent = (args: { path?: string; all?: boolean }) =>
   post<Prefs>("/api/recent/remove", args);
 
+export const setRecentGroup = (body: {
+  path: string;
+  groupId: string;
+  name?: string;
+  kind?: string;
+}) => post<Prefs>("/api/recent/group", body);
+
+export const createRecentGroup = (body: { name: string; color?: WebGroupColor }) =>
+  post<{ group: RecentDocGroup; prefs: Prefs }>("/api/recent/groups/create", body);
+
+export const updateRecentGroup = (body: { id: string; name?: string; color?: WebGroupColor }) =>
+  post<{ group: RecentDocGroup; prefs: Prefs }>("/api/recent/groups/update", body);
+
+export const deleteRecentGroup = (id: string) =>
+  post<Prefs>("/api/recent/groups/delete", { id });
+
 export const dialogOpenFolder = () =>
   post<FolderListing | { cancelled: true }>("/api/dialog-open-folder");
 
@@ -307,6 +332,18 @@ export const listFolder = (path: string, recordRecent = true) =>
 
 export const removeRecentFolder = (args: { path?: string; all?: boolean }) =>
   post<Prefs>("/api/recent-folders/remove", args);
+
+export const setRecentFolderGroup = (body: { path: string; groupId: string }) =>
+  post<Prefs>("/api/recent-folders/group", body);
+
+export const createRecentFolderGroup = (body: { name: string; color?: WebGroupColor }) =>
+  post<{ group: RecentFolderGroup; prefs: Prefs }>("/api/recent-folders/groups/create", body);
+
+export const updateRecentFolderGroup = (body: { id: string; name?: string; color?: WebGroupColor }) =>
+  post<{ group: RecentFolderGroup; prefs: Prefs }>("/api/recent-folders/groups/update", body);
+
+export const deleteRecentFolderGroup = (id: string) =>
+  post<Prefs>("/api/recent-folders/groups/delete", { id });
 
 export const rename = (path: string, newName: string) =>
   post<{ path: string; name: string }>("/api/rename", { path, newName });
@@ -343,6 +380,9 @@ export interface WebDocGroup {
   createdAt: number;
   order: number;
 }
+
+export type RecentDocGroup = WebDocGroup;
+export type RecentFolderGroup = WebDocGroup;
 
 export interface WebDocItem {
   id: string;
@@ -389,6 +429,42 @@ export interface PendingWebOpen {
   title?: string;
 }
 
+export interface NativeExcerptTarget {
+  action: "tab" | "default-book" | "recent" | "new-md" | "picker";
+  tabId?: string;
+  path?: string;
+  label: string;
+  badge?: string;
+  docKind?: "md" | "docx" | "txt";
+  section: "open" | "book" | "recent" | "create";
+}
+
+export interface ExcerptMenuSpec {
+  plainText: boolean;
+  items: NativeExcerptTarget[];
+}
+
+export interface WebTabSelection {
+  text: string;
+  html?: string;
+  url: string;
+  title: string;
+  fromClipboard?: boolean;
+}
+
+export interface ExcerptAppendResult {
+  path: string;
+  name: string;
+  kind: "md" | "docx" | "txt";
+  created: boolean;
+  undoToken: string;
+}
+
+export interface ExcerptUndoResult {
+  path: string;
+  removed: boolean;
+}
+
 export type WebTabEvent =
   | {
       type: "state";
@@ -404,7 +480,19 @@ export type WebTabEvent =
   | { type: "new-tab"; tabId: string; url: string }
   | { type: "focus"; tabId: string }
   | { type: "download-finished"; tabId: string; path: string; filename: string }
-  | { type: "load-error"; tabId: string; message: string; code?: number };
+  | { type: "load-error"; tabId: string; message: string; code?: number }
+  | {
+      type: "excerpt";
+      tabId: string;
+      action: "tab" | "default-book" | "recent" | "new-md" | "picker";
+      tabTargetId?: string;
+      path?: string;
+      text: string;
+      html?: string;
+      url: string;
+      title: string;
+    }
+  | { type: "excerpt-toggle-plain"; tabId: string };
 
 export interface WebTabBoundsPayload {
   tabId: string;
@@ -523,3 +611,23 @@ export const webTabAction = (payload: WebTabActionPayload) =>
 
 export const webTabSuspend = (suspended: boolean) =>
   post<{ snapshots: Record<string, string> }>("/api/webtab/suspend", { suspended });
+
+export const excerptAppend = (body: {
+  path: string;
+  createIfMissing?: boolean;
+  markdown?: string;
+  text?: string;
+  blocks?: Block[];
+}) => post<ExcerptAppendResult>("/api/excerpt/append", body);
+
+export const excerptUndo = (token: string) =>
+  post<ExcerptUndoResult>("/api/excerpt/undo", { token });
+
+export const ensureExcerptBook = (path: string) =>
+  post<Doc>("/api/excerpt/ensure-book", { path });
+
+export const webTabSetExcerptMenu = (spec: ExcerptMenuSpec) =>
+  post<Record<string, never>>("/api/webtab/excerpt-menu", spec);
+
+export const webTabCaptureSelection = (tabId: string, clipboardFallback = true) =>
+  post<WebTabSelection>("/api/webtab/capture-selection", { tabId, clipboardFallback });

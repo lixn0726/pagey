@@ -123,6 +123,7 @@ export interface MdHandle extends FindTarget {
   insertTable(rows?: number, cols?: number): void;
   tableOp(op: "addRow" | "addCol" | "delRow" | "delCol" | "delTable"): void;
   pasteText(text: string): void;
+  appendMarkdown(snippet: string): { undo: () => void };
   undo(): void;
   redo(): void;
   selectAll(): void;
@@ -4522,6 +4523,96 @@ export function mountMarkdown(
     scheduleMermaidRender(undefined, { immediate: true });
   }
 
+  function applyMarkdownContent(
+    targetMd: string,
+    seedMd: string,
+    opts: { scrollToEnd: boolean; flashLast: boolean }
+  ): void {
+    clearStatsTimers();
+    clearSplitSyncTimers();
+
+    if (largeMode) {
+      largeSourceText = targetMd;
+      largeRawBlocks = splitRawMarkdownBlocks(targetMd);
+      if (sourceEditor) {
+        sourceEditor.setText(targetMd, { silent: true });
+        if (opts.scrollToEnd) {
+          sourceEditor.requestMeasure();
+          sourceEditor.setScrollTop(Number.MAX_SAFE_INTEGER);
+        }
+      }
+      if (virtualPreview) {
+        virtualPreview.updateMarkdown(targetMd, largeRawBlocks);
+        if (opts.scrollToEnd) {
+          scroll.scrollTop = scroll.scrollHeight;
+          virtualPreview.renderNow();
+        }
+      }
+      emitAllChangeHooks(targetMd);
+      return;
+    }
+
+    if (viewMode === "source") {
+      const ed = ensureSourceEditor(seedMd);
+      flushPendingSnapshot();
+      commitSnapshot(false);
+      ed.setText(targetMd, { silent: true });
+      if (opts.scrollToEnd) {
+        ed.requestMeasure();
+        ed.setScrollTop(Number.MAX_SAFE_INTEGER);
+      }
+      commitSnapshot(true);
+      emitAllChangeHooks(targetMd);
+      return;
+    }
+
+    flushPendingSnapshot();
+    commitSnapshot(false);
+    marks = [];
+    activeMarkIdx = -1;
+    lastRange = null;
+    lastBlock = null;
+    renderBlocksToPaper(parseMarkdown(targetMd));
+    if (viewMode === "split" && sourceEditor) {
+      sourceEditor.setText(targetMd, { silent: true });
+      if (opts.scrollToEnd) {
+        sourceEditor.requestMeasure();
+        sourceEditor.setScrollTop(Number.MAX_SAFE_INTEGER);
+      }
+    }
+    commitSnapshot(true);
+    emitAllChangeHooks(targetMd);
+    if (opts.scrollToEnd) {
+      if (viewMode === "split") armIgnoreScroll("both");
+      scroll.scrollTop = scroll.scrollHeight;
+    }
+    if (opts.flashLast) {
+      const lastEl = paper.lastElementChild;
+      if (lastEl instanceof HTMLElement) {
+        triggerFlash(lastEl);
+      }
+    }
+  }
+
+  function appendMarkdown(snippet: string): { undo: () => void } {
+    if (destroyed) return { undo: () => {} };
+    const prevMd = collect();
+    const nextMd =
+      prevMd.trim().length === 0
+        ? snippet
+        : `${prevMd.replace(/[ \t\r\n]+$/, "")}\n\n${snippet}`;
+    applyMarkdownContent(nextMd, prevMd, { scrollToEnd: true, flashLast: true });
+    const afterMd = collect();
+    return {
+      undo: () => {
+        if (destroyed) return;
+        const cur = collect();
+        if (cur !== nextMd && cur !== afterMd) return;
+        applyMarkdownContent(prevMd, cur, { scrollToEnd: false, flashLast: false });
+      },
+    };
+  }
+
   /* ---- Select All / Scroll To / Focus ---- */
 
   function selectAll(): void {
@@ -6152,6 +6243,7 @@ export function mountMarkdown(
     insertTable,
     tableOp,
     pasteText,
+    appendMarkdown,
     undo,
     redo,
     selectAll,

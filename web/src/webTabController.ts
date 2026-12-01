@@ -23,6 +23,9 @@ export interface WebTabManagerCallbacks {
   getTabById(tabId: string): DocTab | undefined;
   getLibrary(): WebDocsLibrary;
   onOpenCategorize(tab: DocTab): void;
+  onRequestExcerpt(tab: DocTab): void;
+  onNativeExcerpt(ev: Extract<WebTabEvent, { type: "excerpt" }>): void;
+  onToggleExcerptPlain(): void;
   onCopyUrl(url: string): void;
   onOpenExternal(url: string): void;
   onTabMetaChange(tabId: string, meta: { url: string; title: string }): void;
@@ -547,6 +550,16 @@ export function createWebTabManager(
       callbacks.onOpenCategorize(latest);
     };
 
+    const excerptBtn = makeIconButton(
+      ICONS.excerpt,
+      "摘抄选中内容 (⇧⌘E)",
+      "web-nav-btn web-excerpt-btn",
+      () => {
+        const latest = callbacks.getTabById(tab.id) ?? tab;
+        callbacks.onRequestExcerpt(latest);
+      }
+    );
+
     const copyBtn = makeIconButton(ICONS.copy, "复制链接", "web-nav-btn", () => {
       const latest = callbacks.getTabById(tab.id) ?? tab;
       if (latest.web?.url) callbacks.onCopyUrl(latest.web.url);
@@ -562,7 +575,7 @@ export function createWebTabManager(
       }
     );
 
-    actionsGroup.append(categorizeBtn, copyBtn, externalBtn);
+    actionsGroup.append(categorizeBtn, excerptBtn, copyBtn, externalBtn);
 
     const progressEl = document.createElement("div");
     progressEl.className = "web-progress-bar";
@@ -775,6 +788,14 @@ export function createWebTabManager(
   }
 
   function handleNativeEvent(ev: WebTabEvent): void {
+    if (ev.type === "excerpt") {
+      callbacks.onNativeExcerpt(ev);
+      return;
+    }
+    if (ev.type === "excerpt-toggle-plain") {
+      callbacks.onToggleExcerptPlain();
+      return;
+    }
     if (ev.type === "new-tab") {
       callbacks.onOpenNewWebTab(ev.url);
       return;

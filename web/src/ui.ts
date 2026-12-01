@@ -39,6 +39,7 @@ export const ICONS = {
   ),
   chevronUp: svg(`<path d="M4 10l4-4 4 4"/>`),
   chevronDown: svg(`<path d="M4 6l4 4 4-4"/>`),
+  chevronLeft: svg(`<path d="M10 4l-4 4 4 4"/>`),
   chevronRight: svg(`<path d="M6 4l4 4-4 4"/>`),
   file: svg(
     `<path d="M4 2.2h5.2L12.5 5.5v8.3a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V3.2a1 1 0 0 1 1-1z"/><path d="M9 2.2v3.5h3.5"/>`
@@ -185,6 +186,9 @@ export const ICONS = {
     `<path d="M9.8 2.4l3.8 3.8-1.3 1.3-.9-.4-2.6 2.6.4 1.8-1.2 1.2-2.2-2.2-2.8 2.8-.7-.7 2.8-2.8-2.2-2.2 1.2-1.2 1.8.4 2.6-2.6-.4-.9 1.3-1.3z"/>`
   ),
   stop: svg(`<rect x="4" y="4" width="8" height="8" rx="1.2" fill="currentColor"/>`),
+  excerpt: svg(
+    `<path d="M4 2.2h5.2L12.5 5.5v8.3a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V3.2a1 1 0 0 1 1-1z"/><path d="M9 2.2v3.5h3.5M5.2 8.2h5.6M5.2 11h3.2M11 9.6v2.8M9.6 11h2.8"/>`
+  ),
 } as const;
 
 function rootEl(id: string): HTMLElement {
@@ -198,11 +202,18 @@ function rootEl(id: string): HTMLElement {
 
 /* ---- Toast notifications ---- */
 
+export interface ToastAction {
+  label: string;
+  onClick: () => void;
+}
+
 export function toast(
   msg: string,
   kind: "info" | "success" | "error" = "info",
-  ms = 3200
+  ms?: number,
+  actions?: ToastAction[]
 ): void {
+  const duration = ms ?? (actions?.length ? 5200 : 3200);
   const host = rootEl("toasts");
   while (host.children.length >= 3) {
     host.firstElementChild?.remove();
@@ -227,9 +238,6 @@ export function toast(
   closeBtn.setAttribute("aria-label", "关闭");
   closeBtn.innerHTML = ICONS.close;
 
-  el.append(icon, text, closeBtn);
-  host.appendChild(el);
-
   let closed = false;
   let timer = 0;
   const dismiss = (): void => {
@@ -242,8 +250,28 @@ export function toast(
     window.setTimeout(() => el.remove(), 260);
   };
 
+  if (actions && actions.length > 0) {
+    const actionsEl = document.createElement("span");
+    actionsEl.className = "toast-actions";
+    for (const action of actions) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "toast-action";
+      btn.textContent = action.label;
+      btn.onclick = () => {
+        dismiss();
+        action.onClick();
+      };
+      actionsEl.appendChild(btn);
+    }
+    el.append(icon, text, actionsEl, closeBtn);
+  } else {
+    el.append(icon, text, closeBtn);
+  }
+  host.appendChild(el);
+
   closeBtn.onclick = dismiss;
-  if (ms > 0) timer = window.setTimeout(dismiss, ms);
+  if (duration > 0) timer = window.setTimeout(dismiss, duration);
 }
 
 /* ---- Modals ---- */
@@ -655,6 +683,7 @@ const GENERAL_SHORTCUTS: ShortcutEntry[] = [
   { keys: ["拖拽标签"], label: "排序 / 拖入分屏" },
   { keys: ["⌘F"], label: "查找" },
   { keys: ["⌥⌘F"], label: "查找替换" },
+  { keys: ["⇧⌘E"], label: "摘抄选中内容" },
   { keys: ["⌘=", "⌘-", "⌘0"], label: "缩放" },
   { keys: ["⌃⌘F"], label: "切换全屏" },
   { keys: ["⌘M"], label: "最小化窗口" },
@@ -837,7 +866,14 @@ function mountPopover(
   anchor: AnchorRect,
   gap: number,
   onKeyExtra?: (e: KeyboardEvent) => void,
-  opts?: { trigger?: HTMLElement; tag?: string; onClose?: () => void }
+  opts?: {
+    trigger?: HTMLElement;
+    tag?: string;
+    onClose?: () => void;
+    onEscape?: () => boolean;
+    isInside?: (target: Node) => boolean;
+    onCleanup?: () => void;
+  }
 ): void {
   runOverlayTransition(() => {
     activePopoverTag = opts?.tag ?? null;
@@ -881,7 +917,9 @@ function mountPopover(
     const onOutside = (e: MouseEvent): void => {
       if (
         e.target instanceof Node &&
-        (pop.contains(e.target) || opts?.trigger?.contains(e.target))
+        (pop.contains(e.target) ||
+          opts?.trigger?.contains(e.target) ||
+          opts?.isInside?.(e.target))
       ) {
         return;
       }
@@ -891,6 +929,7 @@ function mountPopover(
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopImmediatePropagation();
+        if (opts?.onEscape?.()) return;
         closePopovers();
         return;
       }
@@ -910,6 +949,7 @@ function mountPopover(
       document.removeEventListener("mousedown", onOutside, true);
       window.removeEventListener("keydown", onKey, true);
       window.removeEventListener("resize", onResize);
+      opts?.onCleanup?.();
     };
   });
 }
@@ -1048,10 +1088,20 @@ export type MenuItem =
       shortcut?: string;
       title?: string;
       icon?: string;
+      checked?: boolean;
       danger?: boolean;
       disabled?: boolean;
-      onSelect: () => void;
+      children?: MenuItem[];
+      onSelect?: () => void;
     };
+
+interface MenuPanelLevel {
+  depth: number;
+  pop: HTMLElement;
+  buttons: HTMLButtonElement[];
+  trigger?: HTMLButtonElement;
+  subTriggers: Map<HTMLButtonElement, MenuItem[]>;
+}
 
 export function openMenu(
   anchorOrPoint: HTMLElement | { x: number; y: number },
@@ -1061,98 +1111,381 @@ export function openMenu(
   runOverlayTransition(() => {
     closePopovers();
 
-    const pop = document.createElement("div");
-  pop.className = "popover ctx-menu";
-  pop.setAttribute("role", "menu");
+    const submenuStack: MenuPanelLevel[] = [];
+    let closeSubmenuTimer = 0;
 
-  const hasIcons = items.some((it) => !("type" in it) && Boolean(it.icon));
-  const buttons: HTMLButtonElement[] = [];
-
-  for (const item of items) {
-    if ("type" in item) {
-      const sep = document.createElement("div");
-      sep.className = "menu-sep";
-      sep.setAttribute("role", "separator");
-      pop.appendChild(sep);
-      continue;
-    }
-
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "menu-item" + (item.danger ? " danger" : "");
-    btn.setAttribute("role", "menuitem");
-    if (item.title) btn.title = item.title;
-    if (item.disabled) {
-      btn.disabled = true;
-      btn.setAttribute("aria-disabled", "true");
-    }
-
-    if (hasIcons) {
-      const iconSpan = document.createElement("span");
-      iconSpan.className = "menu-icon";
-      if (item.icon) iconSpan.innerHTML = item.icon;
-      btn.appendChild(iconSpan);
-    }
-
-    const labelSpan = document.createElement("span");
-    labelSpan.className = "menu-label";
-    labelSpan.textContent = item.label;
-    btn.appendChild(labelSpan);
-
-    if (item.shortcut) {
-      const scSpan = document.createElement("span");
-      scSpan.className = "menu-shortcut";
-      scSpan.textContent = item.shortcut;
-      btn.appendChild(scSpan);
-    }
-
-    btn.onclick = () => {
-      if (item.disabled) return;
-      closePopovers();
-      item.onSelect();
+    const clearCloseTimer = (): void => {
+      if (closeSubmenuTimer) {
+        clearTimeout(closeSubmenuTimer);
+        closeSubmenuTimer = 0;
+      }
     };
 
-    pop.appendChild(btn);
-    if (!item.disabled) buttons.push(btn);
-  }
+    const closeSubmenusFrom = (fromIndex: number): void => {
+      clearCloseTimer();
+      while (submenuStack.length > fromIndex) {
+        const removed = submenuStack.pop();
+        if (!removed) break;
+        removed.trigger?.setAttribute("aria-expanded", "false");
+        removed.pop.remove();
+      }
+    };
 
-  const onMenuKey = (e: KeyboardEvent): void => {
-    if (buttons.length === 0) return;
-    if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
-    e.preventDefault();
-    const cur = buttons.indexOf(document.activeElement as HTMLButtonElement);
-    const delta = e.key === "ArrowDown" ? 1 : -1;
-    const nextIdx =
-      cur === -1
-        ? delta > 0
-          ? 0
-          : buttons.length - 1
-        : (cur + delta + buttons.length) % buttons.length;
-    buttons[nextIdx]?.focus();
+    const scheduleCloseFrom = (fromIndex: number): void => {
+      clearCloseTimer();
+      closeSubmenuTimer = window.setTimeout(() => {
+        closeSubmenuTimer = 0;
+        closeSubmenusFrom(fromIndex);
+      }, 140);
+    };
+
+    const openSubmenu = (
+      depth: number,
+      trigger: HTMLButtonElement,
+      childItems: MenuItem[],
+      focusFirst: boolean
+    ): void => {
+      clearCloseTimer();
+      const existing = submenuStack[depth];
+      if (existing && existing.trigger === trigger) {
+        if (focusFirst) existing.buttons[0]?.focus();
+        return;
+      }
+      closeSubmenusFrom(depth);
+
+      const level = buildMenuPanel(childItems, depth + 1);
+      level.trigger = trigger;
+      trigger.setAttribute("aria-expanded", "true");
+      submenuStack.push(level);
+
+      const root = rootEl("popover-root");
+      level.pop.style.position = "fixed";
+      level.pop.style.left = "0px";
+      level.pop.style.top = "0px";
+      root.appendChild(level.pop);
+
+      const r = trigger.getBoundingClientRect();
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const pad = 8;
+      const sw = level.pop.offsetWidth || 208;
+      const sh = level.pop.offsetHeight || 160;
+
+      let left = r.right + 2;
+      if (left + sw > vw - pad && r.left - 2 - sw >= pad) {
+        left = r.left - 2 - sw;
+      }
+      left = Math.max(pad, Math.min(left, Math.max(pad, vw - sw - pad)));
+
+      let top = r.top - 5;
+      if (top + sh > vh - pad) {
+        top = Math.max(pad, r.bottom + 5 - sh);
+      }
+      top = Math.max(pad, Math.min(top, Math.max(pad, vh - sh - pad)));
+
+      level.pop.style.left = `${Math.round(left)}px`;
+      level.pop.style.top = `${Math.round(top)}px`;
+
+      level.pop.addEventListener("mouseenter", () => clearCloseTimer());
+      level.pop.addEventListener("mouseleave", () => scheduleCloseFrom(depth));
+      level.pop.addEventListener("mousedown", (e) => {
+        e.stopPropagation();
+        e.preventDefault();
+      });
+
+      if (focusFirst) {
+        level.buttons[0]?.focus();
+      }
+    };
+
+    const buildMenuPanel = (
+      menuItems: MenuItem[],
+      depth: number
+    ): MenuPanelLevel => {
+      const pop = document.createElement("div");
+      pop.className = depth > 0 ? "popover ctx-menu ctx-submenu" : "popover ctx-menu";
+      pop.setAttribute("role", "menu");
+
+      const hasIcons = menuItems.some(
+        (it) => !("type" in it) && (Boolean(it.icon) || it.checked !== undefined)
+      );
+      const buttons: HTMLButtonElement[] = [];
+      const subTriggers = new Map<HTMLButtonElement, MenuItem[]>();
+
+      for (const item of menuItems) {
+        if ("type" in item) {
+          const sep = document.createElement("div");
+          sep.className = "menu-sep";
+          sep.setAttribute("role", "separator");
+          pop.appendChild(sep);
+          continue;
+        }
+
+        const hasChildren = Boolean(item.children && item.children.length > 0);
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className =
+          "menu-item" +
+          (item.danger ? " danger" : "") +
+          (hasChildren ? " has-submenu" : "");
+        btn.setAttribute("role", "menuitem");
+        if (item.title) btn.title = item.title;
+        if (item.checked !== undefined) {
+          btn.setAttribute("aria-checked", String(item.checked));
+        }
+        if (hasChildren) {
+          btn.setAttribute("aria-haspopup", "menu");
+          btn.setAttribute("aria-expanded", "false");
+        }
+        if (item.disabled) {
+          btn.disabled = true;
+          btn.setAttribute("aria-disabled", "true");
+        }
+
+        if (hasIcons) {
+          const iconSpan = document.createElement("span");
+          iconSpan.className = "menu-icon";
+          if (item.checked) {
+            iconSpan.innerHTML = ICONS.check;
+          } else if (item.icon) {
+            iconSpan.innerHTML = item.icon;
+          }
+          btn.appendChild(iconSpan);
+        }
+
+        const labelSpan = document.createElement("span");
+        labelSpan.className = "menu-label";
+        labelSpan.textContent = item.label;
+        btn.appendChild(labelSpan);
+
+        if (item.shortcut) {
+          const scSpan = document.createElement("span");
+          scSpan.className = "menu-shortcut";
+          scSpan.textContent = item.shortcut;
+          btn.appendChild(scSpan);
+        }
+
+        if (hasChildren && item.children) {
+          const arrowSpan = document.createElement("span");
+          arrowSpan.className = "menu-submenu-arrow";
+          arrowSpan.innerHTML = ICONS.chevronRight;
+          btn.appendChild(arrowSpan);
+          const children = item.children;
+          subTriggers.set(btn, children);
+
+          btn.addEventListener("mouseenter", () => {
+            if (item.disabled) return;
+            openSubmenu(depth, btn, children, false);
+          });
+          btn.addEventListener("mouseleave", () => {
+            if (item.disabled) return;
+            scheduleCloseFrom(depth);
+          });
+          btn.onclick = () => {
+            if (item.disabled) return;
+            openSubmenu(depth, btn, children, true);
+          };
+        } else {
+          btn.addEventListener("mouseenter", () => {
+            closeSubmenusFrom(depth);
+          });
+          btn.onclick = () => {
+            if (item.disabled) return;
+            closePopovers();
+            item.onSelect?.();
+          };
+        }
+
+        pop.appendChild(btn);
+        if (!item.disabled) buttons.push(btn);
+      }
+
+      return { depth, pop, buttons, subTriggers };
+    };
+
+    const rootLevel = buildMenuPanel(items, 0);
+
+    const onMenuKey = (e: KeyboardEvent): void => {
+      const activeLevel = submenuStack[submenuStack.length - 1] ?? rootLevel;
+      const { buttons, subTriggers } = activeLevel;
+
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        if (buttons.length === 0) return;
+        e.preventDefault();
+        const cur = buttons.indexOf(document.activeElement as HTMLButtonElement);
+        const delta = e.key === "ArrowDown" ? 1 : -1;
+        const nextIdx =
+          cur === -1
+            ? delta > 0
+              ? 0
+              : buttons.length - 1
+            : (cur + delta + buttons.length) % buttons.length;
+        buttons[nextIdx]?.focus();
+        return;
+      }
+
+      if (e.key === "ArrowRight" || e.key === "Enter") {
+        const activeBtn = document.activeElement;
+        if (activeBtn instanceof HTMLButtonElement) {
+          const children = subTriggers.get(activeBtn);
+          if (children) {
+            e.preventDefault();
+            openSubmenu(activeLevel.depth, activeBtn, children, true);
+          }
+        }
+        return;
+      }
+
+      if (e.key === "ArrowLeft" && submenuStack.length > 0) {
+        e.preventDefault();
+        const top = submenuStack[submenuStack.length - 1];
+        const trigger = top?.trigger;
+        closeSubmenusFrom(submenuStack.length - 1);
+        trigger?.focus();
+      }
+    };
+
+    const menuOpts = {
+      ...opts,
+      onEscape: () => {
+        if (submenuStack.length === 0) return false;
+        const top = submenuStack[submenuStack.length - 1];
+        const trigger = top?.trigger;
+        closeSubmenusFrom(submenuStack.length - 1);
+        trigger?.focus();
+        return true;
+      },
+      isInside: (target: Node) =>
+        submenuStack.some((level) => level.pop.contains(target)),
+      onCleanup: () => {
+        closeSubmenusFrom(0);
+      },
+    };
+
+    if ("x" in anchorOrPoint) {
+      mountPopover(
+        rootLevel.pop,
+        {
+          left: anchorOrPoint.x,
+          top: anchorOrPoint.y,
+          right: anchorOrPoint.x,
+          bottom: anchorOrPoint.y,
+        },
+        0,
+        onMenuKey,
+        menuOpts
+      );
+    } else {
+      const r = anchorOrPoint.getBoundingClientRect();
+      mountPopover(
+        rootLevel.pop,
+        { left: r.left, top: r.top, right: r.right, bottom: r.bottom },
+        6,
+        onMenuKey,
+        menuOpts
+      );
+    }
+  });
+}
+
+/* ---- Hover Marquee ---- */
+
+export interface HoverMarqueeHandle {
+  refresh: () => void;
+  setText: (next: string) => void;
+  destroy: () => void;
+}
+
+export function attachHoverMarquee(
+  container: HTMLElement,
+  opts?: { hoverTarget?: HTMLElement; text?: string }
+): HoverMarqueeHandle {
+  const currentText = opts?.text ?? container.textContent ?? "";
+  const textEl = document.createElement("span");
+  textEl.className = "marquee-text";
+  textEl.textContent = currentText;
+
+  container.classList.add("marquee-box");
+  container.replaceChildren(textEl);
+  container.title = currentText;
+
+  const hoverTarget = opts?.hoverTarget ?? container;
+  let destroyed = false;
+  let rafId = 0;
+
+  const cancelScheduledMeasure = (): void => {
+    if (rafId && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+    }
   };
 
-  if ("x" in anchorOrPoint) {
-    mountPopover(
-      pop,
-      {
-        left: anchorOrPoint.x,
-        top: anchorOrPoint.y,
-        right: anchorOrPoint.x,
-        bottom: anchorOrPoint.y,
-      },
-      0,
-      onMenuKey,
-      opts
-    );
-  } else {
-    const r = anchorOrPoint.getBoundingClientRect();
-    mountPopover(
-      pop,
-      { left: r.left, top: r.top, right: r.right, bottom: r.bottom },
-      6,
-      onMenuKey,
-      opts
-    );
+  const measure = (): void => {
+    if (destroyed) return;
+    const overflow = Math.ceil(container.scrollWidth - container.clientWidth);
+    if (overflow > 2 && container.clientWidth > 0) {
+      container.classList.add("is-overflowing");
+      const shift = overflow + 14;
+      const duration = Math.max(2.6, Math.min(14, shift / 42 + 1.8));
+      container.style.setProperty("--marquee-shift", `-${shift}px`);
+      container.style.setProperty("--marquee-duration", `${duration.toFixed(2)}s`);
+    } else {
+      container.classList.remove("is-overflowing", "is-marquee-active");
+      container.style.removeProperty("--marquee-shift");
+      container.style.removeProperty("--marquee-duration");
+    }
+  };
+
+  const scheduleMeasure = (): void => {
+    cancelScheduledMeasure();
+    if (typeof requestAnimationFrame === "function") {
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        measure();
+      });
+    }
+  };
+
+  const onMouseEnter = (): void => {
+    measure();
+    if (container.classList.contains("is-overflowing")) {
+      container.classList.add("is-marquee-active");
+    }
+  };
+
+  const onMouseLeave = (): void => {
+    container.classList.remove("is-marquee-active");
+  };
+
+  hoverTarget.addEventListener("mouseenter", onMouseEnter);
+  hoverTarget.addEventListener("mouseleave", onMouseLeave);
+
+  let resizeObserver: ResizeObserver | null = null;
+  if (typeof ResizeObserver !== "undefined") {
+    resizeObserver = new ResizeObserver(() => measure());
+    resizeObserver.observe(container);
   }
-  });
+
+  scheduleMeasure();
+
+  return {
+    refresh: measure,
+    setText(next: string): void {
+      if (destroyed) return;
+      textEl.textContent = next;
+      container.title = next;
+      container.classList.remove("is-marquee-active");
+      measure();
+      scheduleMeasure();
+    },
+    destroy(): void {
+      if (destroyed) return;
+      destroyed = true;
+      hoverTarget.removeEventListener("mouseenter", onMouseEnter);
+      hoverTarget.removeEventListener("mouseleave", onMouseLeave);
+      cancelScheduledMeasure();
+      resizeObserver?.disconnect();
+      resizeObserver = null;
+    },
+  };
 }

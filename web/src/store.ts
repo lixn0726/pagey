@@ -71,7 +71,14 @@ export const store = {
   folderSidebarOpen: false,
   sidebarMode: "folder" as "folder" | "web",
   webDocs: { groups: [], items: [] } as WebDocsLibrary,
-  prefs: { theme: "system", zoom: 100, recent: [], recentFolders: [] } as Prefs,
+  prefs: {
+    theme: "system",
+    zoom: 100,
+    recent: [],
+    recentFolders: [],
+    recentGroups: [],
+    recentFolderGroups: [],
+  } as Prefs,
 
   get activeTabId(): string | null {
     return this.panes[this.activePane] ?? null;

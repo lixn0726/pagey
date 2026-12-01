@@ -1,6 +1,13 @@
 import * as api from "./api";
 import type { Prefs, WebHistoryRetentionDays } from "./api";
-import { ICONS, openPopover, toast } from "./ui";
+import { effectiveExcerptBookPath } from "./excerpt";
+import {
+  ICONS,
+  attachHoverMarquee,
+  openPopover,
+  toast,
+  type HoverMarqueeHandle,
+} from "./ui";
 
 export interface AppearancePopoverOpts {
   getPrefs: () => Prefs;
@@ -12,11 +19,16 @@ export interface AppearancePopoverOpts {
       bgOpacity?: number;
       bgImageOpacity?: number;
       webHistoryRetentionDays?: WebHistoryRetentionDays;
+      excerptPlainText?: boolean;
     },
     persist: boolean
   ) => void;
   onBgImageChanged: (prefs: Prefs) => void;
   onResetAll: () => Promise<void>;
+  onPickExcerptBook?: () => Promise<void>;
+  onSaveAsExcerptBook?: () => Promise<void>;
+  onOpenExcerptBook?: () => Promise<void>;
+  onResetExcerptBook?: () => Promise<void>;
   onClose?: () => void;
 }
 
@@ -625,13 +637,124 @@ export function openAppearancePopover(
 
   webHistorySection.append(whSectionTitle, whRowHead, whHint);
 
+  /* ---- Default excerpt book section ---- */
+  const excerptSection = document.createElement("div");
+  excerptSection.className = "appear-section";
+
+  const excerptSectionTitle = document.createElement("div");
+  excerptSectionTitle.className = "appear-section-title";
+  excerptSectionTitle.textContent = "默认摘抄本";
+
+  const pathRowEl = document.createElement("div");
+  pathRowEl.className = "appear-excerpt-path-row";
+
+  const excerptBadge = document.createElement("span");
+  excerptBadge.className = "appear-excerpt-badge";
+
+  const pathTextEl = document.createElement("span");
+  pathTextEl.className = "appear-excerpt-path";
+
+  pathRowEl.append(excerptBadge, pathTextEl);
+  const pathMarquee: HoverMarqueeHandle = attachHoverMarquee(pathTextEl, {
+    hoverTarget: pathRowEl,
+  });
+
+  const excerptActions = document.createElement("div");
+  excerptActions.className = "appear-excerpt-actions";
+
+  const runExcerptAction = async (
+    fn: (() => Promise<void>) | undefined
+  ): Promise<void> => {
+    if (busy || !fn) return;
+    busy = true;
+    refreshControls();
+    try {
+      await fn();
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      busy = false;
+      if (pop.isConnected) refreshControls();
+    }
+  };
+
+  const makeExcerptBtn = (
+    label: string,
+    handler?: () => Promise<void>
+  ): HTMLButtonElement => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "appear-btn";
+    btn.textContent = label;
+    btn.onclick = () => void runExcerptAction(handler);
+    return btn;
+  };
+
+  const pickExcerptBtn = makeExcerptBtn("选择已有…", opts.onPickExcerptBook);
+  const saveAsExcerptBtn = makeExcerptBtn("新建位置…", opts.onSaveAsExcerptBook);
+  const openExcerptBtn = makeExcerptBtn("打开", opts.onOpenExcerptBook);
+  const resetExcerptBtn = makeExcerptBtn("恢复默认", opts.onResetExcerptBook);
+
+  excerptActions.append(
+    pickExcerptBtn,
+    saveAsExcerptBtn,
+    openExcerptBtn,
+    resetExcerptBtn
+  );
+
+  const excerptFmtRow = document.createElement("div");
+  excerptFmtRow.className = "appear-row-head";
+
+  const excerptFmtLabel = document.createElement("span");
+  excerptFmtLabel.className = "appear-label";
+  excerptFmtLabel.textContent = "摘抄默认格式";
+
+  const excerptFmtSeg = document.createElement("div");
+  excerptFmtSeg.className = "appear-seg-group";
+  excerptFmtSeg.setAttribute("role", "group");
+  excerptFmtSeg.setAttribute("aria-label", "摘抄默认格式");
+
+  const excerptFmtBtns = new Map<boolean, HTMLButtonElement>();
+  const syncExcerptFmtBtns = (plainText: boolean): void => {
+    for (const [isPlain, btn] of excerptFmtBtns) {
+      const active = isPlain === plainText;
+      btn.classList.toggle("is-active", active);
+      btn.setAttribute("aria-pressed", active ? "true" : "false");
+    }
+  };
+
+  for (const [isPlain, label] of [
+    [false, "附带出处"],
+    [true, "仅纯文本"],
+  ] as const) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "appear-seg-btn";
+    btn.textContent = label;
+    btn.onclick = () => {
+      syncExcerptFmtBtns(isPlain);
+      opts.onUpdatePrefs({ excerptPlainText: isPlain }, true);
+    };
+    excerptFmtBtns.set(isPlain, btn);
+    excerptFmtSeg.appendChild(btn);
+  }
+
+  excerptFmtRow.append(excerptFmtLabel, excerptFmtSeg);
+  excerptSection.append(
+    excerptSectionTitle,
+    pathRowEl,
+    excerptActions,
+    excerptFmtRow
+  );
+
   pop.append(
     headEl,
     fontSection,
     mdWidthSection,
     bgOpacitySection,
     bgImgSection,
-    webHistorySection
+    webHistorySection,
+    excerptSection
   );
 
   /* ---- Refresh & Actions ---- */
@@ -683,6 +806,23 @@ export function openAppearancePopover(
     imgOpRow.classList.toggle("is-dim", !hasImg);
 
     syncRetentionBtns(prefs.webHistoryRetentionDays === 3 ? 3 : 7);
+
+    const customExcerptPath = (prefs.excerptBookPath ?? "").trim();
+    const effectiveBookPath = effectiveExcerptBookPath(prefs);
+    const hasCustomBook = Boolean(customExcerptPath);
+    excerptBadge.textContent = hasCustomBook ? "自定义" : "默认";
+    excerptBadge.classList.toggle("is-custom", hasCustomBook);
+    const displayBookPath = effectiveBookPath
+      ? effectiveBookPath.replace(/^\/Users\/[^/]+(?=\/|$)/, "~")
+      : "未配置";
+    pathMarquee.setText(displayBookPath);
+    pathTextEl.title = effectiveBookPath || "未配置";
+    pathRowEl.title = effectiveBookPath || "未配置";
+    pickExcerptBtn.disabled = busy || !opts.onPickExcerptBook;
+    saveAsExcerptBtn.disabled = busy || !opts.onSaveAsExcerptBook;
+    openExcerptBtn.disabled = busy || !opts.onOpenExcerptBook || !effectiveBookPath;
+    resetExcerptBtn.disabled = busy || !opts.onResetExcerptBook || !hasCustomBook;
+    syncExcerptFmtBtns(Boolean(prefs.excerptPlainText));
   }
 
   pickBgBtn.onclick = async () => {
@@ -763,8 +903,10 @@ export function openAppearancePopover(
     gap: 6,
     tag: "appearance",
     onClose: () => {
+      pathMarquee.destroy();
       flushPersist();
       opts.onClose?.();
     },
   });
+  pathMarquee.refresh();
 }

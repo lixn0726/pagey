@@ -84,9 +84,9 @@ cat > Pagey.app/Contents/Info.plist <<'EOF'
 	<key>CFBundleIdentifier</key>
 	<string>dev.pagey.app</string>
 	<key>CFBundleVersion</key>
-	<string>2</string>
+	<string>3</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.2.0</string>
+	<string>0.2.1</string>
 	<key>CFBundleExecutable</key>
 	<string>pagey</string>
 	<key>CFBundleIconFile</key>
@@ -398,9 +398,9 @@ cat > "$PLUGIN_DIR/Contents/Info.plist" <<'EOF'
 	<key>CFBundlePackageType</key>
 	<string>BNDL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.2.0</string>
+	<string>0.2.1</string>
 	<key>CFBundleVersion</key>
-	<string>2</string>
+	<string>3</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>13.0</string>
 	<key>NSPrincipalClass</key>

@@ -119,12 +119,23 @@ type WebTabAction struct {
 	Backwards bool    `json:"backwards,omitempty"`
 }
 
+// WebTabSelection holds captured text/HTML/metadata from an embedded WebTab view.
+type WebTabSelection struct {
+	Text          string `json:"text"`
+	HTML          string `json:"html,omitempty"`
+	URL           string `json:"url"`
+	Title         string `json:"title"`
+	FromClipboard bool   `json:"fromClipboard,omitempty"`
+}
+
 // WebTabHooks provides native WebTab lifecycle and control callbacks.
 type WebTabHooks struct {
-	Open       func(req WebTabOpenReq) error
-	SetBounds  func(bounds WebTabBounds) error
-	Action     func(act WebTabAction) error
-	SetSuspend func(suspended bool) (map[string]string, error)
+	Open             func(req WebTabOpenReq) error
+	SetBounds        func(bounds WebTabBounds) error
+	Action           func(act WebTabAction) error
+	SetSuspend       func(suspended bool) (map[string]string, error)
+	SetExcerptMenu   func(menuJSON string) error
+	CaptureSelection func(tabID string, clipboardFallback bool) (*WebTabSelection, error)
 }
 
 type server struct {
@@ -138,6 +149,7 @@ type server struct {
 	prefs        *PrefsStore
 	webdocs      *WebDocsStore
 	webhistory   *WebHistoryStore
+	excerpts     *excerptUndoStore
 }
 
 // Options configures a GOffice HTTP server instance.
@@ -198,6 +210,7 @@ func NewWithOptions(dist fs.FS, opts Options) http.Handler {
 		prefs:        prefs,
 		webdocs:      webdocs,
 		webhistory:   webhistory,
+		excerpts:     newExcerptUndoStore(),
 	}
 
 	mux := http.NewServeMux()
@@ -213,7 +226,15 @@ func NewWithOptions(dist fs.FS, opts Options) http.Handler {
 	mux.HandleFunc("POST /api/bg-image-pick", s.handleBgImagePick)
 	mux.HandleFunc("DELETE /api/bg-image", s.handleBgImageDelete)
 	mux.HandleFunc("POST /api/recent/remove", s.handleRecentRemove)
+	mux.HandleFunc("POST /api/recent/group", s.handleRecentGroup)
+	mux.HandleFunc("POST /api/recent/groups/create", s.handleRecentGroupCreate)
+	mux.HandleFunc("POST /api/recent/groups/update", s.handleRecentGroupUpdate)
+	mux.HandleFunc("POST /api/recent/groups/delete", s.handleRecentGroupDelete)
 	mux.HandleFunc("POST /api/recent-folders/remove", s.handleRecentFoldersRemove)
+	mux.HandleFunc("POST /api/recent-folders/group", s.handleRecentFolderGroup)
+	mux.HandleFunc("POST /api/recent-folders/groups/create", s.handleRecentFolderGroupCreate)
+	mux.HandleFunc("POST /api/recent-folders/groups/update", s.handleRecentFolderGroupUpdate)
+	mux.HandleFunc("POST /api/recent-folders/groups/delete", s.handleRecentFolderGroupDelete)
 	mux.HandleFunc("POST /api/rename", s.handleRename)
 	mux.HandleFunc("POST /api/reveal", s.handleReveal)
 	mux.HandleFunc("POST /api/title", s.handleTitle)
@@ -249,6 +270,11 @@ func NewWithOptions(dist fs.FS, opts Options) http.Handler {
 	mux.HandleFunc("POST /api/webtab/bounds", s.handleWebTabBounds)
 	mux.HandleFunc("POST /api/webtab/action", s.handleWebTabAction)
 	mux.HandleFunc("POST /api/webtab/suspend", s.handleWebTabSuspend)
+	mux.HandleFunc("POST /api/webtab/excerpt-menu", s.handleWebTabExcerptMenu)
+	mux.HandleFunc("POST /api/webtab/capture-selection", s.handleWebTabCaptureSelection)
+	mux.HandleFunc("POST /api/excerpt/ensure-book", s.handleExcerptEnsureBook)
+	mux.HandleFunc("POST /api/excerpt/append", s.handleExcerptAppend)
+	mux.HandleFunc("POST /api/excerpt/undo", s.handleExcerptUndo)
 	mux.HandleFunc("POST /api/quit", s.handleQuit)
 	if dist != nil {
 		mux.Handle("/", http.FileServerFS(dist))
@@ -368,6 +394,8 @@ func (s *server) handlePrefsUpdate(w http.ResponseWriter, r *http.Request) {
 		SidebarSide             *string  `json:"sidebarSide"`
 		SidebarWidth            *int     `json:"sidebarWidth"`
 		WebHistoryRetentionDays *int     `json:"webHistoryRetentionDays"`
+		ExcerptBookPath         *string  `json:"excerptBookPath"`
+		ExcerptPlainText        *bool    `json:"excerptPlainText"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
@@ -387,6 +415,8 @@ func (s *server) handlePrefsUpdate(w http.ResponseWriter, r *http.Request) {
 		SidebarSide:             body.SidebarSide,
 		SidebarWidth:            body.SidebarWidth,
 		WebHistoryRetentionDays: body.WebHistoryRetentionDays,
+		ExcerptBookPath:         body.ExcerptBookPath,
+		ExcerptPlainText:        body.ExcerptPlainText,
 	})
 	if body.WebHistoryRetentionDays != nil && s.webhistory != nil {
 		s.webhistory.SetRetentionDays(updated.WebHistoryRetentionDays)
@@ -421,6 +451,131 @@ func (s *server) handleRecentRemove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, s.prefs.RemoveRecent(body.Path, body.All))
+}
+
+// POST /api/recent/group {path, groupId, name?, kind?} → Prefs
+func (s *server) handleRecentGroup(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Path    string `json:"path"`
+		GroupID string `json:"groupId"`
+		Name    string `json:"name"`
+		Kind    string `json:"kind"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	path := strings.TrimSpace(body.Path)
+	groupID := strings.TrimSpace(body.GroupID)
+	if path == "" {
+		writeErrMsg(w, http.StatusBadRequest, "missing path")
+		return
+	}
+	if !filepath.IsAbs(path) {
+		writeErrMsg(w, http.StatusBadRequest, "path must be absolute")
+		return
+	}
+	path = filepath.Clean(path)
+	if !s.checkPath(w, path, false) {
+		return
+	}
+	if groupID != "" && !s.prefs.HasRecentGroup(groupID) {
+		writeWebDocsErr(w, ErrGroupNotFound)
+		return
+	}
+
+	var fallback *office.Doc
+	if !s.prefs.hasRecent(path) {
+		info, err := os.Stat(path)
+		if err != nil {
+			if os.IsNotExist(err) {
+				writeErrMsg(w, http.StatusNotFound, "文件不存在")
+				return
+			}
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		if info.IsDir() {
+			writeErrMsg(w, http.StatusBadRequest, "path is a directory")
+			return
+		}
+		name := strings.TrimSpace(body.Name)
+		if name == "" {
+			name = filepath.Base(path)
+		}
+		kind := strings.TrimSpace(body.Kind)
+		if kind == "" {
+			kind, _ = office.KindForExt(path)
+		}
+		fallback = &office.Doc{
+			Path: path,
+			Name: name,
+			Kind: kind,
+		}
+	}
+
+	updated := s.prefs.SetRecentGroup(path, groupID, fallback)
+	writeJSON(w, http.StatusOK, updated)
+}
+
+// POST /api/recent/groups/create {"name", "color"?} → {"group", "prefs"}
+func (s *server) handleRecentGroupCreate(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Name  string `json:"name"`
+		Color string `json:"color"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	grp, prefs, err := s.prefs.CreateRecentGroup(body.Name, body.Color)
+	if err != nil {
+		writeWebDocsErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"group": grp,
+		"prefs": prefs,
+	})
+}
+
+// POST /api/recent/groups/update {"id", "name"?, "color"?} → {"group", "prefs"}
+func (s *server) handleRecentGroupUpdate(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ID    string  `json:"id"`
+		Name  *string `json:"name"`
+		Color *string `json:"color"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	grp, prefs, err := s.prefs.UpdateRecentGroup(body.ID, body.Name, body.Color)
+	if err != nil {
+		writeWebDocsErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"group": grp,
+		"prefs": prefs,
+	})
+}
+
+// POST /api/recent/groups/delete {"id"} → Prefs
+func (s *server) handleRecentGroupDelete(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ID string `json:"id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	prefs, err := s.prefs.DeleteRecentGroup(body.ID)
+	if err != nil {
+		writeWebDocsErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, prefs)
 }
 
 func isValidRenameTarget(name string) bool {

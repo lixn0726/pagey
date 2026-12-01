@@ -243,10 +243,13 @@ func TestPrefsStoreFolderHistoryAndSidebar(t *testing.T) {
 	prefsPath := filepath.Join(dir, "prefs.json")
 	store := newPrefsStore(prefsPath)
 
-	// Default JSON has recentFolders: [].
+	// Default JSON has recentFolders: [] and recentFolderGroups: [].
 	got := store.Get()
 	if got.RecentFolders == nil || len(got.RecentFolders) != 0 {
 		t.Fatalf("default RecentFolders = %#v, want non-nil empty", got.RecentFolders)
+	}
+	if got.RecentFolderGroups == nil || len(got.RecentFolderGroups) != 0 {
+		t.Fatalf("default RecentFolderGroups = %#v, want non-nil empty", got.RecentFolderGroups)
 	}
 	raw, err := json.Marshal(got)
 	if err != nil {
@@ -254,6 +257,9 @@ func TestPrefsStoreFolderHistoryAndSidebar(t *testing.T) {
 	}
 	if !strings.Contains(string(raw), `"recentFolders":[]`) {
 		t.Fatalf("JSON %s missing \"recentFolders\":[]", string(raw))
+	}
+	if !strings.Contains(string(raw), `"recentFolderGroups":[]`) {
+		t.Fatalf("JSON %s missing \"recentFolderGroups\":[]", string(raw))
 	}
 
 	// Nil / empty path ignored.
@@ -526,5 +532,370 @@ func TestHTTPFolderAndSidebarEndpoints(t *testing.T) {
 	rec = doJSONReq(t, hGUI, http.MethodPost, "/api/reveal", map[string]any{"path": folderA, "allowDir": true})
 	if rec.Code != http.StatusOK || revealed != folderA {
 		t.Fatalf("reveal dir with allowDir = %d %s revealed=%q", rec.Code, rec.Body.String(), revealed)
+	}
+}
+
+func TestRecentFolderGroupLifecycle(t *testing.T) {
+	dir := t.TempDir()
+	prefsPath := filepath.Join(dir, "prefs.json")
+	dist := fstest.MapFS{"index.html": {Data: []byte("ok")}}
+	h := newWithPrefs(dist, true, nil, Hooks{}, prefsPath)
+
+	rec := doJSONReq(t, h, http.MethodGet, "/api/prefs", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/prefs status = %d", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), `"recentFolderGroups":[]`) {
+		t.Fatalf("expected non-null empty recentFolderGroups in JSON, got %s", rec.Body.String())
+	}
+
+	// 1. CRUD via /api/recent-folders/groups/{create,update,delete}.
+	rec = doJSONReq(t, h, http.MethodPost, "/api/recent-folders/groups/create", map[string]any{
+		"name":  "Workspaces",
+		"color": "blue",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("create folder group status = %d: %s", rec.Code, rec.Body.String())
+	}
+	var createResp struct {
+		Group RecentDocGroup `json:"group"`
+		Prefs Prefs          `json:"prefs"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &createResp); err != nil {
+		t.Fatal(err)
+	}
+	folderGroupID := createResp.Group.ID
+	if !strings.HasPrefix(folderGroupID, "fg-") {
+		t.Fatalf("expected fg- prefix for folder group ID, got %q", folderGroupID)
+	}
+	if len(createResp.Prefs.RecentFolderGroups) != 1 || createResp.Prefs.RecentFolderGroups[0].ID != folderGroupID {
+		t.Fatalf("prefs.recentFolderGroups = %+v", createResp.Prefs.RecentFolderGroups)
+	}
+
+	// Validation: duplicate name (case-insensitive) -> 409, invalid color -> 400, empty name -> 400.
+	rec = doJSONReq(t, h, http.MethodPost, "/api/recent-folders/groups/create", map[string]any{"name": "workspaces"})
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("duplicate folder group status = %d, want 409", rec.Code)
+	}
+	rec = doJSONReq(t, h, http.MethodPost, "/api/recent-folders/groups/create", map[string]any{"name": "Other", "color": "neon"})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid color status = %d, want 400", rec.Code)
+	}
+	rec = doJSONReq(t, h, http.MethodPost, "/api/recent-folders/groups/create", map[string]any{"name": "   "})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("empty name status = %d, want 400", rec.Code)
+	}
+
+	// Update group + missing ID -> 404 + duplicate name on update -> 409.
+	rec = doJSONReq(t, h, http.MethodPost, "/api/recent-folders/groups/update", map[string]any{
+		"id":    folderGroupID,
+		"name":  "Client Work",
+		"color": "green",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("update folder group status = %d: %s", rec.Code, rec.Body.String())
+	}
+	var updateResp struct {
+		Group RecentDocGroup `json:"group"`
+		Prefs Prefs          `json:"prefs"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &updateResp); err != nil {
+		t.Fatal(err)
+	}
+	if updateResp.Group.Name != "Client Work" || updateResp.Group.Color != "green" {
+		t.Fatalf("updated folder group = %+v", updateResp.Group)
+	}
+	rec = doJSONReq(t, h, http.MethodPost, "/api/recent-folders/groups/update", map[string]any{"id": "fg-missing", "name": "X"})
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("update missing folder group status = %d, want 404", rec.Code)
+	}
+	rec = doJSONReq(t, h, http.MethodPost, "/api/recent-folders/groups/delete", map[string]any{"id": "fg-missing"})
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("delete missing folder group status = %d, want 404", rec.Code)
+	}
+
+	// 2. Create a doc group (dg-) and a web group (wg-) to verify strict cross-tab isolation.
+	rec = doJSONReq(t, h, http.MethodPost, "/api/recent/groups/create", map[string]any{
+		"name":  "Doc Group",
+		"color": "amber",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("create doc group status = %d: %s", rec.Code, rec.Body.String())
+	}
+	var docGrpResp struct {
+		Group RecentDocGroup `json:"group"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &docGrpResp); err != nil {
+		t.Fatal(err)
+	}
+	docGroupID := docGrpResp.Group.ID
+
+	rec = doJSONReq(t, h, http.MethodPost, "/api/webdocs/groups/create", map[string]any{
+		"name":  "Web Group",
+		"color": "purple",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("create web group status = %d: %s", rec.Code, rec.Body.String())
+	}
+	var webGrpResp struct {
+		Group WebDocGroup `json:"group"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &webGrpResp); err != nil {
+		t.Fatal(err)
+	}
+	webGroupID := webGrpResp.Group.ID
+
+	// 3. Validate /api/recent-folders/group path checks & cross-group isolation.
+	groupedFolder := filepath.Join(dir, "grouped-proj")
+	if err := os.MkdirAll(groupedFolder, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	docFile := writeTempFile(t, dir, "note.md", "# Note\n")
+
+	// Assigning dg- or wg- to folder -> 404.
+	rec = doJSONReq(t, h, http.MethodPost, "/api/recent-folders/group", map[string]any{
+		"path":    groupedFolder,
+		"groupId": docGroupID,
+	})
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("assign dg- group to folder status = %d, want 404: %s", rec.Code, rec.Body.String())
+	}
+	rec = doJSONReq(t, h, http.MethodPost, "/api/recent-folders/group", map[string]any{
+		"path":    groupedFolder,
+		"groupId": webGroupID,
+	})
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("assign wg- group to folder status = %d, want 404: %s", rec.Code, rec.Body.String())
+	}
+
+	// Assigning fg- to local doc via /api/recent/group -> 404.
+	rec = doJSONReq(t, h, http.MethodPost, "/api/recent/group", map[string]any{
+		"path":    docFile,
+		"groupId": folderGroupID,
+	})
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("assign fg- group to local file status = %d, want 404: %s", rec.Code, rec.Body.String())
+	}
+
+	// Missing folder -> 404; file path -> 400 "path is not a directory".
+	rec = doJSONReq(t, h, http.MethodPost, "/api/recent-folders/group", map[string]any{
+		"path":    filepath.Join(dir, "does-not-exist"),
+		"groupId": folderGroupID,
+	})
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("missing folder status = %d, want 404: %s", rec.Code, rec.Body.String())
+	}
+	rec = doJSONReq(t, h, http.MethodPost, "/api/recent-folders/group", map[string]any{
+		"path":    docFile,
+		"groupId": folderGroupID,
+	})
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "path is not a directory") {
+		t.Fatalf("file as folder status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+
+	// Assign valid fg- group to folder.
+	rec = doJSONReq(t, h, http.MethodPost, "/api/recent-folders/group", map[string]any{
+		"path":    groupedFolder,
+		"groupId": folderGroupID,
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("assign fg- group status = %d: %s", rec.Code, rec.Body.String())
+	}
+	var prefs Prefs
+	if err := json.Unmarshal(rec.Body.Bytes(), &prefs); err != nil {
+		t.Fatal(err)
+	}
+	if len(prefs.RecentFolders) != 1 || prefs.RecentFolders[0].Path != groupedFolder || prefs.RecentFolders[0].GroupID != folderGroupID {
+		t.Fatalf("recentFolders after group assign = %+v", prefs.RecentFolders)
+	}
+
+	// 4. Reopen grouped folder via /api/folder/list (calls AddRecentFolder) and open 17 ungrouped folders;
+	// grouped folder must keep its GroupID and survive ungrouped eviction.
+	rec = doJSONReq(t, h, http.MethodPost, "/api/folder/list", map[string]any{"path": groupedFolder})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("reopen grouped folder status = %d: %s", rec.Code, rec.Body.String())
+	}
+	for i := 0; i < maxRecentFolders+2; i++ {
+		uf := filepath.Join(dir, fmt.Sprintf("ungrouped-dir-%02d", i))
+		if err := os.MkdirAll(uf, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		rec = doJSONReq(t, h, http.MethodPost, "/api/folder/list", map[string]any{"path": uf})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("open ungrouped folder %d status = %d: %s", i, rec.Code, rec.Body.String())
+		}
+	}
+
+	rec = doJSONReq(t, h, http.MethodGet, "/api/prefs", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/prefs status = %d", rec.Code)
+	}
+	var afterOpen Prefs
+	if err := json.Unmarshal(rec.Body.Bytes(), &afterOpen); err != nil {
+		t.Fatal(err)
+	}
+	if len(afterOpen.RecentFolders) != maxRecentFolders+1 {
+		t.Fatalf("len(RecentFolders) = %d, want %d (%d ungrouped + 1 grouped)", len(afterOpen.RecentFolders), maxRecentFolders+1, maxRecentFolders)
+	}
+	foundGrouped := false
+	for _, f := range afterOpen.RecentFolders {
+		if f.Path == groupedFolder {
+			foundGrouped = true
+			if f.GroupID != folderGroupID {
+				t.Fatalf("grouped folder lost GroupID: got %q, want %q", f.GroupID, folderGroupID)
+			}
+		}
+	}
+	if !foundGrouped {
+		t.Fatalf("grouped folder %s was evicted from RecentFolders", groupedFolder)
+	}
+
+	// 5. Deleting doc group & web group must NOT touch recentFolders or recentFolderGroups.
+	rec = doJSONReq(t, h, http.MethodPost, "/api/recent/groups/delete", map[string]string{"id": docGroupID})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("delete doc group status = %d: %s", rec.Code, rec.Body.String())
+	}
+	rec = doJSONReq(t, h, http.MethodPost, "/api/webdocs/groups/delete", map[string]string{"id": webGroupID})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("delete web group status = %d: %s", rec.Code, rec.Body.String())
+	}
+
+	rec = doJSONReq(t, h, http.MethodGet, "/api/prefs", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/prefs status = %d", rec.Code)
+	}
+	var afterOtherDeletes Prefs
+	if err := json.Unmarshal(rec.Body.Bytes(), &afterOtherDeletes); err != nil {
+		t.Fatal(err)
+	}
+	if len(afterOtherDeletes.RecentFolderGroups) != 1 || afterOtherDeletes.RecentFolderGroups[0].ID != folderGroupID {
+		t.Fatalf("recentFolderGroups altered by doc/web deletes: %+v", afterOtherDeletes.RecentFolderGroups)
+	}
+	foundStillGrouped := false
+	for _, f := range afterOtherDeletes.RecentFolders {
+		if f.Path == groupedFolder && f.GroupID == folderGroupID {
+			foundStillGrouped = true
+		}
+	}
+	if !foundStillGrouped {
+		t.Fatalf("grouped folder lost GroupID after doc/web deletes")
+	}
+
+	// Re-create doc group and web group to confirm deleting folder group leaves them intact.
+	rec = doJSONReq(t, h, http.MethodPost, "/api/recent/groups/create", map[string]any{"name": "Doc Kept", "color": "blue"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("create kept doc group status = %d: %s", rec.Code, rec.Body.String())
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &docGrpResp); err != nil {
+		t.Fatal(err)
+	}
+	keptDocGroupID := docGrpResp.Group.ID
+
+	rec = doJSONReq(t, h, http.MethodPost, "/api/webdocs/groups/create", map[string]any{"name": "Web Kept", "color": "rose"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("create kept web group status = %d: %s", rec.Code, rec.Body.String())
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &webGrpResp); err != nil {
+		t.Fatal(err)
+	}
+	keptWebGroupID := webGrpResp.Group.ID
+
+	// 6. Delete folder group -> clears recentFolders[i].groupId and re-caps ungrouped count (maxRecentFolders=15),
+	// while leaving recentGroups and webdocs.groups intact.
+	rec = doJSONReq(t, h, http.MethodPost, "/api/recent-folders/groups/delete", map[string]string{"id": folderGroupID})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("delete folder group status = %d: %s", rec.Code, rec.Body.String())
+	}
+	var afterFolderDelete Prefs
+	if err := json.Unmarshal(rec.Body.Bytes(), &afterFolderDelete); err != nil {
+		t.Fatal(err)
+	}
+	if afterFolderDelete.RecentFolderGroups == nil || len(afterFolderDelete.RecentFolderGroups) != 0 {
+		t.Fatalf("expected empty non-nil recentFolderGroups after delete, got %#v", afterFolderDelete.RecentFolderGroups)
+	}
+	if len(afterFolderDelete.RecentFolders) != maxRecentFolders {
+		t.Fatalf("expected RecentFolders re-capped to %d after group delete, got %d", maxRecentFolders, len(afterFolderDelete.RecentFolders))
+	}
+	for _, f := range afterFolderDelete.RecentFolders {
+		if f.GroupID != "" {
+			t.Fatalf("expected all folder GroupIDs cleared, found %+v", f)
+		}
+	}
+	if len(afterFolderDelete.RecentGroups) != 1 || afterFolderDelete.RecentGroups[0].ID != keptDocGroupID {
+		t.Fatalf("recentGroups altered by folder group delete: %+v", afterFolderDelete.RecentGroups)
+	}
+
+	rec = doJSONReq(t, h, http.MethodGet, "/api/webdocs", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/webdocs status = %d", rec.Code)
+	}
+	var webLib WebDocsLibrary
+	if err := json.Unmarshal(rec.Body.Bytes(), &webLib); err != nil {
+		t.Fatal(err)
+	}
+	if len(webLib.Groups) != 1 || webLib.Groups[0].ID != keptWebGroupID {
+		t.Fatalf("webdocs.groups altered by folder group delete: %+v", webLib.Groups)
+	}
+
+	// 7. normalizePrefs strips orphaned / dg- / wg- groupIds on RecentFolders on reload.
+	validFolder := filepath.Join(dir, "norm-valid")
+	dgFolder := filepath.Join(dir, "norm-dg")
+	wgFolder := filepath.Join(dir, "norm-wg")
+	orphanFolder := filepath.Join(dir, "norm-orphan")
+	for _, p := range []string{validFolder, dgFolder, wgFolder, orphanFolder} {
+		if err := os.MkdirAll(p, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rawPrefs := Prefs{
+		Theme: "dark",
+		Zoom:  100,
+		RecentGroups: []RecentDocGroup{
+			{ID: "dg-1", Name: "Docs", Color: "blue", CreatedAt: 10, Order: 0},
+		},
+		RecentFolderGroups: []RecentDocGroup{
+			{ID: "fg-b", Name: " Beta ", Color: "invalid-color", CreatedAt: 20, Order: 5},
+			{ID: "fg-a", Name: " Alpha ", Color: "blue", CreatedAt: 10, Order: 1},
+			{ID: "fg-a", Name: "Dup Alpha", Color: "green", CreatedAt: 30, Order: 0},
+		},
+		RecentFolders: []RecentFolder{
+			{Path: validFolder, Name: "norm-valid", GroupID: " fg-a "},
+			{Path: dgFolder, Name: "norm-dg", GroupID: "dg-1"},
+			{Path: wgFolder, Name: "norm-wg", GroupID: "wg-legacy-1"},
+			{Path: orphanFolder, Name: "norm-orphan", GroupID: "fg-missing"},
+		},
+	}
+	b, err := json.MarshalIndent(rawPrefs, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyPrefsPath := filepath.Join(dir, "norm-folder-prefs.json")
+	if err := os.WriteFile(legacyPrefsPath, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reloaded := newPrefsStore(legacyPrefsPath).Get()
+	if len(reloaded.RecentFolderGroups) != 2 {
+		t.Fatalf("normalized recentFolderGroups len = %d, want 2: %+v", len(reloaded.RecentFolderGroups), reloaded.RecentFolderGroups)
+	}
+	if reloaded.RecentFolderGroups[0].ID != "fg-a" || reloaded.RecentFolderGroups[0].Name != "Alpha" || reloaded.RecentFolderGroups[0].Order != 0 {
+		t.Fatalf("normalized recentFolderGroups[0] = %+v", reloaded.RecentFolderGroups[0])
+	}
+	if reloaded.RecentFolderGroups[1].ID != "fg-b" || reloaded.RecentFolderGroups[1].Name != "Beta" || reloaded.RecentFolderGroups[1].Color != "" || reloaded.RecentFolderGroups[1].Order != 1 {
+		t.Fatalf("normalized recentFolderGroups[1] = %+v", reloaded.RecentFolderGroups[1])
+	}
+	if len(reloaded.RecentFolders) != 4 {
+		t.Fatalf("reloaded RecentFolders len = %d, want 4", len(reloaded.RecentFolders))
+	}
+	if reloaded.RecentFolders[0].GroupID != "fg-a" {
+		t.Fatalf("expected trimmed valid fg-a GroupID kept, got %q", reloaded.RecentFolders[0].GroupID)
+	}
+	if reloaded.RecentFolders[1].GroupID != "" {
+		t.Fatalf("expected dg-1 GroupID stripped from RecentFolders, got %q", reloaded.RecentFolders[1].GroupID)
+	}
+	if reloaded.RecentFolders[2].GroupID != "" {
+		t.Fatalf("expected wg-legacy-1 GroupID stripped from RecentFolders, got %q", reloaded.RecentFolders[2].GroupID)
+	}
+	if reloaded.RecentFolders[3].GroupID != "" {
+		t.Fatalf("expected orphaned fg-missing GroupID stripped from RecentFolders, got %q", reloaded.RecentFolders[3].GroupID)
 	}
 }

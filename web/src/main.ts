@@ -8,6 +8,10 @@ import type {
   MdImageRef,
   PendingWebOpen,
   Prefs,
+  RecentDocGroup,
+  RecentFolder,
+  RecentFolderGroup,
+  RecentItem,
   Sheet,
   SidebarSide,
   TextLang,
@@ -150,10 +154,24 @@ import {
 import { createWebTabManager } from "./webTabController";
 import {
   createWebDocsSidebar,
+  openGroupPromptModal,
   openWebDocEditModal,
   openWebUrlModal,
 } from "./webDocsSidebar";
 import { openWebHistoryModal } from "./webHistoryModal";
+import {
+  buildExcerptTargets,
+  buildNativeExcerptMenuSpec,
+  effectiveExcerptBookPath,
+  formatExcerptForTarget,
+  isWritableExcerptDoc,
+  joinTextWithBlankLine,
+  type ExcerptPayload,
+  type ExcerptSource,
+  type ExcerptTarget,
+  type WritableExcerptKind,
+} from "./excerpt";
+import { openExcerptModal, type ExcerptBookUpdateResult } from "./excerptModal";
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 
@@ -699,6 +717,15 @@ const webTabMgr = createWebTabManager({
   getLibrary: () => store.webDocs,
   onOpenCategorize: (tab) => {
     void openCategorizeForWebTab(tab);
+  },
+  onRequestExcerpt: (tab) => {
+    void openExcerptPickerForWebTab(tab);
+  },
+  onNativeExcerpt: (ev) => {
+    void handleNativeWebTabExcerpt(ev);
+  },
+  onToggleExcerptPlain: () => {
+    void toggleExcerptPlainPref();
   },
   onCopyUrl: (url) => {
     api
@@ -1598,6 +1625,7 @@ function updateAppearancePrefs(
     bgOpacity?: number;
     bgImageOpacity?: number;
     webHistoryRetentionDays?: 3 | 7;
+    excerptPlainText?: boolean;
   },
   persist: boolean
 ): void {
@@ -1617,6 +1645,10 @@ function updateAppearancePrefs(
   if (patch.webHistoryRetentionDays !== undefined) {
     store.prefs.webHistoryRetentionDays = patch.webHistoryRetentionDays;
   }
+  if (patch.excerptPlainText !== undefined) {
+    store.prefs.excerptPlainText = patch.excerptPlainText;
+    scheduleSyncNativeExcerptMenu();
+  }
   applyAppearance(store.prefs);
   if (persist) {
     api
@@ -1625,6 +1657,7 @@ function updateAppearancePrefs(
         if (seq !== appearancePersistSeq) return;
         store.prefs = p;
         applyAppearance(p);
+        scheduleSyncNativeExcerptMenu();
       })
       .catch(() => {});
   }
@@ -1642,6 +1675,30 @@ function toggleAppearancePopover(anchor: HTMLButtonElement): void {
     onBgImageChanged: (p) => {
       store.prefs = p;
       applyAppearance(p);
+    },
+    onPickExcerptBook: async () => {
+      const path = await pickExistingExcerptBookPath();
+      if (!path) return;
+      await applyExcerptBookPath(path);
+      toast("已更新默认摘抄本路径", "success");
+    },
+    onSaveAsExcerptBook: async () => {
+      const path = await saveAsExcerptBookPath();
+      if (!path) return;
+      await applyExcerptBookPath(path);
+      toast("已更新默认摘抄本路径", "success");
+    },
+    onOpenExcerptBook: async () => {
+      const bookPath = effectiveExcerptBookPath(store.prefs);
+      if (!bookPath) return;
+      const doc = await api.ensureExcerptBook(bookPath);
+      closePopovers();
+      openDocInTab(doc);
+      void refreshPrefs();
+    },
+    onResetExcerptBook: async () => {
+      await applyExcerptBookPath("");
+      toast("已恢复默认摘抄本路径", "info");
     },
     onResetAll: async () => {
       const seq = ++appearancePersistSeq;
@@ -1805,6 +1862,18 @@ function markTabDirty(tab: DocTab, paneIdx?: 0 | 1): void {
     renderDocTabs();
     syncFolderSidebarTabs();
   }
+}
+
+function clearTabDirty(tab: DocTab, paneIdx?: 0 | 1): void {
+  if (!tab.dirty) return;
+  tab.dirty = false;
+  if (tab.id === store.activeTabId) refreshTitle();
+  if (isSplit()) {
+    const idx = paneIdx ?? findPaneByTabId(tab.id);
+    if (idx !== null) renderPaneHeader(panesRt[idx], tab, true);
+  }
+  renderDocTabs();
+  syncFolderSidebarTabs();
 }
 
 /* ---- status bar & selection helpers ---- */
@@ -3025,6 +3094,370 @@ async function openWebUrl(
   }
 }
 
+async function setDocGroup(
+  path: string,
+  groupId: string,
+  meta?: { name?: string; kind?: string }
+): Promise<RecentItem[]> {
+  try {
+    store.prefs = await api.setRecentGroup({
+      path,
+      groupId,
+      name: meta?.name,
+      kind: meta?.kind,
+    });
+    refreshOpenWelcomes();
+    scheduleSyncNativeExcerptMenu();
+    toast(groupId ? "已归入分组" : "已移出分组", "success", 1800);
+  } catch (e) {
+    toast(errMsg(e), "error");
+  }
+  return store.prefs.recent;
+}
+
+async function setFolderGroup(
+  path: string,
+  groupId: string
+): Promise<RecentFolder[]> {
+  try {
+    store.prefs = await api.setRecentFolderGroup({ path, groupId });
+    folderSidebar.setRecentFolders(store.prefs.recentFolders);
+    refreshOpenWelcomes();
+    toast(groupId ? "已归入分组" : "已移出分组", "success", 1800);
+  } catch (e) {
+    toast(errMsg(e), "error");
+  }
+  return store.prefs.recentFolders;
+}
+
+async function createWebDocGroupAndRefresh(
+  name: string,
+  color?: WebGroupColor
+): Promise<{ group: WebDocGroup; library: WebDocsLibrary }> {
+  const res = await api.createWebDocGroup({ name, color });
+  store.webDocs = res.library;
+  refreshAllWebChrome();
+  return res;
+}
+
+async function renameWebDocGroupAndRefresh(
+  id: string,
+  name: string
+): Promise<WebDocGroup[]> {
+  const res = await api.updateWebDocGroup({ id, name });
+  store.webDocs = res.library;
+  refreshAllWebChrome();
+  return store.webDocs.groups;
+}
+
+async function recolorWebDocGroupAndRefresh(
+  id: string,
+  color: WebGroupColor
+): Promise<WebDocGroup[]> {
+  const res = await api.updateWebDocGroup({ id, color });
+  store.webDocs = res.library;
+  refreshAllWebChrome();
+  return store.webDocs.groups;
+}
+
+async function deleteWebDocGroupAndRefresh(
+  id: string
+): Promise<{ groups: WebDocGroup[] }> {
+  store.webDocs = await api.deleteWebDocGroup(id);
+  refreshAllWebChrome();
+  return { groups: store.webDocs.groups };
+}
+
+async function createDocGroupAndRefresh(
+  name: string,
+  color?: WebGroupColor
+): Promise<{ group: RecentDocGroup; prefs: Prefs }> {
+  const res = await api.createRecentGroup({ name, color });
+  store.prefs = res.prefs;
+  refreshOpenWelcomes();
+  scheduleSyncNativeExcerptMenu();
+  return res;
+}
+
+async function renameDocGroupAndRefresh(
+  id: string,
+  name: string
+): Promise<RecentDocGroup[]> {
+  const res = await api.updateRecentGroup({ id, name });
+  store.prefs = res.prefs;
+  refreshOpenWelcomes();
+  scheduleSyncNativeExcerptMenu();
+  return store.prefs.recentGroups ?? [];
+}
+
+async function recolorDocGroupAndRefresh(
+  id: string,
+  color: WebGroupColor
+): Promise<RecentDocGroup[]> {
+  const res = await api.updateRecentGroup({ id, color });
+  store.prefs = res.prefs;
+  refreshOpenWelcomes();
+  return store.prefs.recentGroups ?? [];
+}
+
+async function deleteDocGroupAndRefresh(
+  id: string
+): Promise<{ groups: RecentDocGroup[]; items: RecentItem[] }> {
+  store.prefs = await api.deleteRecentGroup(id);
+  refreshOpenWelcomes();
+  scheduleSyncNativeExcerptMenu();
+  return {
+    groups: store.prefs.recentGroups ?? [],
+    items: store.prefs.recent,
+  };
+}
+
+async function createFolderGroupAndRefresh(
+  name: string,
+  color?: WebGroupColor
+): Promise<{ group: RecentFolderGroup; prefs: Prefs }> {
+  const res = await api.createRecentFolderGroup({ name, color });
+  store.prefs = res.prefs;
+  refreshOpenWelcomes();
+  return res;
+}
+
+async function renameFolderGroupAndRefresh(
+  id: string,
+  name: string
+): Promise<RecentFolderGroup[]> {
+  const res = await api.updateRecentFolderGroup({ id, name });
+  store.prefs = res.prefs;
+  refreshOpenWelcomes();
+  return store.prefs.recentFolderGroups ?? [];
+}
+
+async function recolorFolderGroupAndRefresh(
+  id: string,
+  color: WebGroupColor
+): Promise<RecentFolderGroup[]> {
+  const res = await api.updateRecentFolderGroup({ id, color });
+  store.prefs = res.prefs;
+  refreshOpenWelcomes();
+  return store.prefs.recentFolderGroups ?? [];
+}
+
+async function deleteFolderGroupAndRefresh(
+  id: string
+): Promise<{ groups: RecentFolderGroup[]; folders: RecentFolder[] }> {
+  store.prefs = await api.deleteRecentFolderGroup(id);
+  folderSidebar.setRecentFolders(store.prefs.recentFolders);
+  refreshOpenWelcomes();
+  return {
+    groups: store.prefs.recentFolderGroups ?? [],
+    folders: store.prefs.recentFolders,
+  };
+}
+
+type GroupScope = "files" | "folders" | "web";
+
+function groupsForScope(scope: GroupScope): WebDocGroup[] {
+  if (scope === "files") return store.prefs.recentGroups ?? [];
+  if (scope === "folders") return store.prefs.recentFolderGroups ?? [];
+  return store.webDocs.groups;
+}
+
+function findGroupInScope(
+  scope: GroupScope,
+  groupId: string
+): WebDocGroup | undefined {
+  return groupsForScope(scope).find((g) => g.id === groupId);
+}
+
+function runGroupPromptModal(opts: {
+  title: string;
+  confirmLabel: string;
+  initialName?: string;
+  initialColor?: WebGroupColor;
+  showColorPicker?: boolean;
+  showNameInput?: boolean;
+  onConfirm: (
+    name: string,
+    color: WebGroupColor
+  ) => Promise<WebDocGroup[] | void>;
+}): Promise<WebDocGroup[] | void> {
+  return new Promise((resolve) => {
+    let result: WebDocGroup[] | void = undefined;
+    let settled = false;
+    const finish = (): void => {
+      if (settled) return;
+      settled = true;
+      resolve(result);
+    };
+    openGroupPromptModal({
+      title: opts.title,
+      confirmLabel: opts.confirmLabel,
+      initialName: opts.initialName,
+      initialColor: opts.initialColor,
+      showColorPicker: opts.showColorPicker,
+      showNameInput: opts.showNameInput,
+      onConfirm: async (name, color) => {
+        result = await opts.onConfirm(name, color);
+      },
+    });
+    const modalRoot = document.getElementById("modal-root");
+    const backdrop = modalRoot?.lastElementChild ?? null;
+    if (!modalRoot || !backdrop) {
+      finish();
+      return;
+    }
+    const obs = new MutationObserver(() => {
+      if (!backdrop.isConnected) {
+        obs.disconnect();
+        finish();
+      }
+    });
+    obs.observe(modalRoot, { childList: true });
+  });
+}
+
+async function promptCreateScopedGroup(
+  scope: GroupScope,
+  assignToDoc?: {
+    path: string;
+    name?: string;
+    kind?: string;
+  }
+): Promise<WebDocGroup[] | void> {
+  const title =
+    scope === "files"
+      ? "新建文档分组"
+      : scope === "folders"
+        ? "新建文件夹分组"
+        : "新建网页分组";
+  return runGroupPromptModal({
+    title,
+    confirmLabel: "创建",
+    onConfirm: async (name, color) => {
+      try {
+        if (scope === "files") {
+          const res = await createDocGroupAndRefresh(name, color);
+          if (assignToDoc) {
+            await setDocGroup(assignToDoc.path, res.group.id, {
+              name: assignToDoc.name,
+              kind: assignToDoc.kind,
+            });
+          } else {
+            toast(`已创建分组“${res.group.name}”`, "success");
+          }
+          return store.prefs.recentGroups ?? [];
+        }
+        if (scope === "folders") {
+          const res = await createFolderGroupAndRefresh(name, color);
+          toast(`已创建分组“${res.group.name}”`, "success");
+          return store.prefs.recentFolderGroups ?? [];
+        }
+        const res = await createWebDocGroupAndRefresh(name, color);
+        toast(`已创建分组“${res.group.name}”`, "success");
+        return store.webDocs.groups;
+      } catch (e) {
+        toast(errMsg(e), "error");
+      }
+    },
+  });
+}
+
+async function promptRenameScopedGroup(
+  scope: GroupScope,
+  group: WebDocGroup
+): Promise<WebDocGroup[] | void> {
+  return runGroupPromptModal({
+    title: "重命名分组",
+    confirmLabel: "保存",
+    initialName: group.name,
+    showColorPicker: false,
+    onConfirm: async (name) => {
+      try {
+        if (scope === "files") {
+          return await renameDocGroupAndRefresh(group.id, name);
+        }
+        if (scope === "folders") {
+          return await renameFolderGroupAndRefresh(group.id, name);
+        }
+        return await renameWebDocGroupAndRefresh(group.id, name);
+      } catch (e) {
+        toast(errMsg(e), "error");
+      }
+    },
+  });
+}
+
+async function recolorScopedGroup(
+  scope: GroupScope,
+  group: WebDocGroup,
+  color: WebGroupColor
+): Promise<WebDocGroup[] | void> {
+  try {
+    if (scope === "files") {
+      return await recolorDocGroupAndRefresh(group.id, color);
+    }
+    if (scope === "folders") {
+      return await recolorFolderGroupAndRefresh(group.id, color);
+    }
+    return await recolorWebDocGroupAndRefresh(group.id, color);
+  } catch (e) {
+    toast(errMsg(e), "error");
+  }
+}
+
+async function confirmDeleteScopedGroup(
+  scope: GroupScope,
+  group: WebDocGroup
+): Promise<
+  { groups: WebDocGroup[]; items?: RecentItem[]; folders?: RecentFolder[] } | void
+> {
+  const targetLabel =
+    scope === "files" ? "文档" : scope === "folders" ? "文件夹" : "网页";
+  const resDlg = await confirmDialog({
+    title: "删除分组",
+    message: `确定删除分组“${group.name}”吗？其中的${targetLabel}记录将保留在“未分组”中。`,
+    confirmLabel: "删除",
+    cancelLabel: "取消",
+    danger: true,
+  });
+  if (resDlg !== "confirm") return;
+  try {
+    if (scope === "files") return await deleteDocGroupAndRefresh(group.id);
+    if (scope === "folders") return await deleteFolderGroupAndRefresh(group.id);
+    return await deleteWebDocGroupAndRefresh(group.id);
+  } catch (e) {
+    toast(errMsg(e), "error");
+  }
+}
+
+function buildDocGroupSubmenuItems(
+  path: string,
+  name: string,
+  kind: string
+): MenuItem[] {
+  const currentGroupId =
+    store.prefs.recent.find((r) => r.path === path)?.groupId ?? "";
+  const items: MenuItem[] = (store.prefs.recentGroups ?? []).map((g) => ({
+    label: g.name,
+    checked: currentGroupId === g.id,
+    onSelect: () => void setDocGroup(path, g.id, { name, kind }),
+  }));
+  if (currentGroupId) {
+    if (items.length > 0) items.push({ type: "sep" });
+    items.push({
+      label: "移出分组",
+      onSelect: () => void setDocGroup(path, "", { name, kind }),
+    });
+  }
+  if (items.length > 0) items.push({ type: "sep" });
+  items.push({
+    label: "新建分组…",
+    icon: ICONS.plus,
+    onSelect: () => void promptCreateScopedGroup("files", { path, name, kind }),
+  });
+  return items;
+}
+
 async function openWebUrlDialog(initialUrl?: string): Promise<void> {
   closePopovers();
   let prefill = initialUrl;
@@ -3058,9 +3491,7 @@ async function openWebUrlDialog(initialUrl?: string): Promise<void> {
     },
     onCreateGroup: async (name, color) => {
       try {
-        const res = await api.createWebDocGroup({ name, color });
-        store.webDocs = res.library;
-        refreshAllWebChrome();
+        const res = await createWebDocGroupAndRefresh(name, color);
         return res.group;
       } catch (e) {
         toast(errMsg(e), "error");
@@ -3086,9 +3517,7 @@ function openEditWebDocModal(item: WebDocItem): void {
     },
     onCreateGroup: async (name, color) => {
       try {
-        const res = await api.createWebDocGroup({ name, color });
-        store.webDocs = res.library;
-        refreshAllWebChrome();
+        const res = await createWebDocGroupAndRefresh(name, color);
         return res.group;
       } catch (e) {
         toast(errMsg(e), "error");
@@ -3197,6 +3626,720 @@ async function openCategorizeForWebTab(tab: DocTab): Promise<void> {
   openEditWebDocModal(item);
 }
 
+/* ---- excerpt to document workflow ---- */
+
+let excerptMenuSyncTimer = 0;
+let lastExcerptMenuKey = "";
+
+function syncNativeExcerptMenuNow(): void {
+  if (EMBED_MODE) return;
+  const activeTab = getActiveTab();
+  const targets = buildExcerptTargets({
+    tabs: store.tabs,
+    panes: store.panes,
+    activePane: store.activePane,
+    recent: store.prefs.recent,
+    prefs: store.prefs,
+    sourceTabId: activeTab?.doc?.kind === "web" ? activeTab.id : undefined,
+  });
+  const spec = buildNativeExcerptMenuSpec(
+    targets,
+    Boolean(store.prefs.excerptPlainText)
+  );
+  const key = JSON.stringify(spec);
+  if (key === lastExcerptMenuKey) return;
+  lastExcerptMenuKey = key;
+  api.webTabSetExcerptMenu(spec).catch(() => {});
+}
+
+function scheduleSyncNativeExcerptMenu(): void {
+  if (EMBED_MODE) return;
+  window.clearTimeout(excerptMenuSyncTimer);
+  excerptMenuSyncTimer = window.setTimeout(() => {
+    excerptMenuSyncTimer = 0;
+    syncNativeExcerptMenuNow();
+  }, 80);
+}
+
+function serializeSelectionHtml(containerRoot?: HTMLElement | null): string {
+  const sel = document.getSelection();
+  if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return "";
+  const range = sel.getRangeAt(0);
+  if (containerRoot && !containerRoot.contains(range.commonAncestorContainer)) {
+    return "";
+  }
+  const div = document.createElement("div");
+  div.appendChild(range.cloneContents());
+  for (const el of div.querySelectorAll("script, style, noscript")) {
+    el.remove();
+  }
+  const html = div.innerHTML;
+  return html.length > 200_000 ? html.slice(0, 200_000) : html;
+}
+
+function captureLocalTabSelection(
+  tab: DocTab,
+  rt: PaneRuntime
+): { text: string; html?: string } | null {
+  if (!tab.doc || tab.doc.kind === "web") return null;
+  if (tab.doc.kind === "md") {
+    const raw = rt.md?.getSelection() ?? "";
+    const text = sanitizePaperClipboardText(raw);
+    const html =
+      !rt.md?.isSourceFocused() && !rt.md?.isSourceMode()
+        ? serializeSelectionHtml(rt.bodyEl)
+        : undefined;
+    return { text, html: html || undefined };
+  }
+  if (tab.doc.kind === "docx") {
+    const sel = document.getSelection();
+    const raw =
+      sel && !sel.isCollapsed && rt.bodyEl.contains(sel.anchorNode)
+        ? sel.toString()
+        : "";
+    const text = sanitizePaperClipboardText(raw);
+    const html = text ? serializeSelectionHtml(rt.bodyEl) : undefined;
+    return { text, html: html || undefined };
+  }
+  if (tab.doc.kind === "text") {
+    const text = rt.text?.getSelection() ?? "";
+    return { text };
+  }
+  if (tab.doc.kind === "xlsx" || tab.doc.kind === "csv") {
+    const f = editField();
+    if (f && rt.bodyEl.contains(f)) {
+      const start = f.selectionStart ?? 0;
+      const end = f.selectionEnd ?? 0;
+      return { text: f.value.slice(start, end) };
+    }
+    const tsv = rt.sheet ? (selectionTSV(rt.sheet.inst) ?? "") : "";
+    return { text: tsv };
+  }
+  return { text: "" };
+}
+
+function buildSourceForTab(tab: DocTab): ExcerptSource {
+  if (tab.doc?.kind === "web") {
+    return {
+      kind: "web",
+      url: tab.web?.url ?? tab.doc.path ?? "",
+      title: tab.web?.title || tab.doc.name || "",
+      tabId: tab.id,
+    };
+  }
+  return {
+    kind: "doc",
+    name: tab.doc?.name ?? "未命名",
+    path: tab.doc?.path ?? "",
+    docKind: tab.doc?.kind ?? "text",
+    lang: tab.doc?.lang,
+    tabId: tab.id,
+  };
+}
+
+async function toggleExcerptPlainPref(
+  explicitNext?: boolean,
+  silent = false
+): Promise<void> {
+  const nextPlain = explicitNext ?? !Boolean(store.prefs.excerptPlainText);
+  store.prefs.excerptPlainText = nextPlain;
+  scheduleSyncNativeExcerptMenu();
+  if (!silent) {
+    toast(
+      nextPlain ? "已切换为仅纯文本摘抄" : "已开启附带来源出处",
+      "info",
+      2200
+    );
+  }
+  try {
+    store.prefs = await api.setPrefs({ excerptPlainText: nextPlain });
+    scheduleSyncNativeExcerptMenu();
+  } catch (e) {
+    toast(errMsg(e), "error");
+  }
+}
+
+async function toggleExcerptPlainPrefFromModal(nextPlain: boolean): Promise<void> {
+  await toggleExcerptPlainPref(nextPlain, true);
+}
+
+function validateExcerptBookPath(path?: string): string | null {
+  if (!path) return null;
+  if (!isWritableExcerptDoc("", path)) {
+    toast("仅支持 .md、.docx 或 .txt 格式作为默认摘抄本", "error");
+    return null;
+  }
+  return path;
+}
+
+async function pickExistingExcerptBookPath(): Promise<string | null> {
+  const r = await api.dialogPick();
+  if (r.cancelled) return null;
+  return validateExcerptBookPath(r.path);
+}
+
+async function saveAsExcerptBookPath(): Promise<string | null> {
+  const r = await api.saveAs("摘抄本.md");
+  if ("cancelled" in r) return null;
+  return validateExcerptBookPath(r.path);
+}
+
+async function applyExcerptBookPath(path: string): Promise<void> {
+  store.prefs = await api.setPrefs({ excerptBookPath: path });
+  scheduleSyncNativeExcerptMenu();
+}
+
+function openExcerptModalForPayload(
+  initialPayload: ExcerptPayload,
+  sourceTab?: DocTab
+): void {
+  const computeModalState = (): ExcerptBookUpdateResult => {
+    const targets = buildExcerptTargets({
+      tabs: store.tabs,
+      panes: store.panes,
+      activePane: store.activePane,
+      recent: store.prefs.recent,
+      prefs: store.prefs,
+      sourceTabId: sourceTab?.id,
+      sourcePath: sourceTab?.doc?.kind !== "web" ? sourceTab?.doc?.path : undefined,
+    });
+    return {
+      targets,
+      hasCustomBook: Boolean(store.prefs.excerptBookPath?.trim()),
+    };
+  };
+
+  const state = computeModalState();
+  openExcerptModal({
+    payload: initialPayload,
+    targets: state.targets,
+    plainText: Boolean(store.prefs.excerptPlainText),
+    hasCustomBook: state.hasCustomBook,
+    onSelectTarget: (target, plain, p) => executeExcerptToTarget(p, target, plain),
+    onCreateNew: (kind, plain, p) => executeExcerptToNewDoc(p, kind, plain),
+    onTogglePlainText: (nextPlain) => toggleExcerptPlainPrefFromModal(nextPlain),
+    onReadClipboard: async () => {
+      try {
+        const { text } = await api.getClipboard();
+        if (!text.trim()) return null;
+        return { ...initialPayload, text, html: undefined };
+      } catch {
+        return null;
+      }
+    },
+    onPickExistingExcerptBook: async () => {
+      try {
+        const p = await pickExistingExcerptBookPath();
+        if (!p) return null;
+        await applyExcerptBookPath(p);
+        return computeModalState();
+      } catch (e) {
+        toast(errMsg(e), "error");
+        return null;
+      }
+    },
+    onChangeExcerptBook: async () => {
+      try {
+        const p = await saveAsExcerptBookPath();
+        if (!p) return null;
+        await applyExcerptBookPath(p);
+        return computeModalState();
+      } catch (e) {
+        toast(errMsg(e), "error");
+        return null;
+      }
+    },
+    onResetExcerptBook: async () => {
+      try {
+        await applyExcerptBookPath("");
+        return computeModalState();
+      } catch (e) {
+        toast(errMsg(e), "error");
+        return null;
+      }
+    },
+  });
+}
+
+async function openExcerptPickerForWebTab(tab: DocTab): Promise<void> {
+  if (!tab.web) return;
+  let text = "";
+  let html: string | undefined;
+  let url = tab.web.url || tab.doc?.path || "";
+  let title = tab.web.title || tab.doc?.name || "";
+  try {
+    const sel = await api.webTabCaptureSelection(tab.id, true);
+    text = sel.text ?? "";
+    html = sel.html || undefined;
+    if (sel.url) url = sel.url;
+    if (sel.title) title = sel.title;
+  } catch {
+    /* empty fallback lets user click "从剪贴板读取" in modal */
+  }
+  const payload: ExcerptPayload = {
+    text,
+    html,
+    source: {
+      kind: "web",
+      url,
+      title,
+      tabId: tab.id,
+    },
+  };
+  openExcerptModalForPayload(payload, tab);
+}
+
+function triggerExcerptFromActiveTab(): void {
+  const tab = getActiveTab();
+  if (!tab?.doc) return;
+  if (tab.doc.kind === "web") {
+    void openExcerptPickerForWebTab(tab);
+    return;
+  }
+  const sel = captureLocalTabSelection(tab, activePaneRt());
+  if (!sel || !sel.text.trim()) {
+    toast("请先选中要摘抄的文本", "info");
+    return;
+  }
+  openExcerptModalForPayload(
+    {
+      text: sel.text,
+      html: sel.html,
+      source: buildSourceForTab(tab),
+    },
+    tab
+  );
+}
+
+async function handleNativeWebTabExcerpt(
+  ev: Extract<WebTabEvent, { type: "excerpt" }>
+): Promise<void> {
+  const sourceTab = findTabById(ev.tabId);
+  const payload: ExcerptPayload = {
+    text: ev.text,
+    html: ev.html || undefined,
+    source: {
+      kind: "web",
+      url: ev.url || sourceTab?.web?.url || "",
+      title: ev.title || sourceTab?.web?.title || sourceTab?.doc?.name || "",
+      tabId: ev.tabId,
+    },
+  };
+  const plainText = Boolean(store.prefs.excerptPlainText);
+
+  if (ev.action === "picker" || !ev.text.trim()) {
+    openExcerptModalForPayload(payload, sourceTab);
+    return;
+  }
+  if (ev.action === "new-md") {
+    executeExcerptToNewDoc(payload, "md", plainText);
+    return;
+  }
+  if (ev.action === "tab" && ev.tabTargetId) {
+    const targetTab = findTabById(ev.tabTargetId);
+    const targetKind = targetTab?.doc
+      ? isWritableExcerptDoc(
+          targetTab.doc.kind,
+          targetTab.doc.path || targetTab.doc.name,
+          targetTab.doc.lang
+        )
+      : null;
+    if (targetTab && targetKind) {
+      const oppositeIdx: 0 | 1 = store.activePane === 0 ? 1 : 0;
+      const target: ExcerptTarget = {
+        id: `tab:${targetTab.id}`,
+        kind: "tab",
+        docKind: targetKind,
+        label: targetTab.doc?.name || "未命名",
+        tabId: targetTab.id,
+        path: targetTab.doc?.path || undefined,
+        isOppositeSplit: isSplit() && store.panes[oppositeIdx] === targetTab.id,
+      };
+      await executeExcerptToTarget(payload, target, plainText);
+      return;
+    }
+    if (ev.path) {
+      const diskKind = isWritableExcerptDoc("", ev.path);
+      if (diskKind) {
+        await executeExcerptToTarget(
+          payload,
+          {
+            id: `recent:${ev.path}`,
+            kind: "recent",
+            docKind: diskKind,
+            label: ev.path,
+            path: ev.path,
+          },
+          plainText
+        );
+        return;
+      }
+    }
+    openExcerptModalForPayload(payload, sourceTab);
+    return;
+  }
+  if (ev.action === "default-book") {
+    const bookPath = ev.path || effectiveExcerptBookPath(store.prefs);
+    if (!bookPath) {
+      openExcerptModalForPayload(payload, sourceTab);
+      return;
+    }
+    const bookKind = isWritableExcerptDoc("", bookPath) ?? "md";
+    await executeExcerptToTarget(
+      payload,
+      {
+        id: `default-book:${bookPath}`,
+        kind: "default-book",
+        docKind: bookKind,
+        label: bookPath,
+        path: bookPath,
+        isDefaultBook: true,
+        createIfMissing: true,
+      },
+      plainText
+    );
+    return;
+  }
+  if (ev.action === "recent" && ev.path) {
+    const recentKind = isWritableExcerptDoc("", ev.path);
+    if (!recentKind) {
+      openExcerptModalForPayload(payload, sourceTab);
+      return;
+    }
+    await executeExcerptToTarget(
+      payload,
+      {
+        id: `recent:${ev.path}`,
+        kind: "recent",
+        docKind: recentKind,
+        label: ev.path,
+        path: ev.path,
+      },
+      plainText
+    );
+    return;
+  }
+  openExcerptModalForPayload(payload, sourceTab);
+}
+
+async function executeExcerptToTarget(
+  payload: ExcerptPayload,
+  target: ExcerptTarget,
+  plainText: boolean
+): Promise<void> {
+  const openTab =
+    (target.tabId ? findTabById(target.tabId) : undefined) ??
+    (target.path ? findTabByPath(target.path) : undefined);
+
+  if (openTab?.doc) {
+    const docKind = isWritableExcerptDoc(
+      openTab.doc.kind,
+      openTab.doc.path || openTab.doc.name,
+      openTab.doc.lang
+    );
+    if (!docKind) {
+      toast("目标文档格式不支持摘抄写入", "error");
+      return;
+    }
+    const formatted = formatExcerptForTarget(payload, docKind, { plainText });
+    const targetRt = findPaneRtByTabId(openTab.id);
+    const prevDirty = openTab.dirty;
+    let undoFn: () => void;
+
+    if (targetRt) {
+      let undoHandle: { undo: () => void } | null = null;
+      if (docKind === "md") {
+        if (!targetRt.md) {
+          toast("目标 Markdown 编辑器未就绪", "error");
+          return;
+        }
+        undoHandle = targetRt.md.appendMarkdown(formatted.markdown ?? "");
+      } else if (docKind === "docx") {
+        if (!targetRt.docx) {
+          toast("目标 Word 编辑器未就绪", "error");
+          return;
+        }
+        undoHandle = targetRt.docx.appendBlocks(formatted.blocks ?? []);
+      } else {
+        if (!targetRt.text) {
+          toast("目标文本编辑器未就绪", "error");
+          return;
+        }
+        undoHandle = targetRt.text.appendText(formatted.text ?? "");
+        if (undoHandle === null) {
+          toast("目标文档当前为只读模式，无法摘抄写入", "error");
+          return;
+        }
+      }
+      markTabDirty(openTab, targetRt.idx);
+
+      let undone = false;
+      undoFn = () => {
+        if (undone) return;
+        undone = true;
+        if (!findTabById(openTab.id)) return;
+        if (findPaneRtByTabId(openTab.id) === targetRt) {
+          undoHandle?.undo();
+          if (!prevDirty) clearTabDirty(openTab, targetRt.idx);
+          toast(`已撤销对 ${openTab.doc?.name ?? "文档"} 的摘抄`, "info");
+        } else {
+          switchDocTab(openTab.id);
+          toast("标签页已切换，请在编辑器中按 ⌘Z 撤销", "info");
+        }
+      };
+    } else {
+      let restoreSnapshot: () => void;
+      if (docKind === "md") {
+        const prevMd = openTab.doc.markdown ?? "";
+        openTab.doc.markdown = joinTextWithBlankLine(
+          prevMd,
+          formatted.markdown ?? ""
+        );
+        restoreSnapshot = () => {
+          if (openTab.doc) openTab.doc.markdown = prevMd;
+        };
+      } else if (docKind === "txt") {
+        const prevText = openTab.doc.text ?? "";
+        openTab.doc.text = joinTextWithBlankLine(prevText, formatted.text ?? "");
+        restoreSnapshot = () => {
+          if (openTab.doc) openTab.doc.text = prevText;
+        };
+      } else {
+        const prevBlocks = openTab.doc.blocks ?? [];
+        const newBlocks = formatted.blocks ?? [];
+        const isSingleBlank =
+          prevBlocks.length === 1 &&
+          prevBlocks[0]?.type !== "table" &&
+          !prevBlocks[0]?.hr &&
+          !(prevBlocks[0]?.text ?? "").replace(/\u200B/g, "").trim() &&
+          !(prevBlocks[0]?.segs ?? []).some(
+            (s) => s.t.replace(/\u200B/g, "").trim() !== ""
+          );
+        openTab.doc.blocks =
+          isSingleBlank && newBlocks.length > 0
+            ? [...newBlocks]
+            : [...prevBlocks, ...newBlocks];
+        restoreSnapshot = () => {
+          if (openTab.doc) openTab.doc.blocks = prevBlocks;
+        };
+      }
+      markTabDirty(openTab);
+
+      let undone = false;
+      undoFn = () => {
+        if (undone) return;
+        undone = true;
+        if (!findTabById(openTab.id) || !openTab.doc) return;
+        if (findPaneRtByTabId(openTab.id)) {
+          switchDocTab(openTab.id);
+          toast("标签页已切换，请在编辑器中按 ⌘Z 撤销", "info");
+          return;
+        }
+        restoreSnapshot();
+        if (!prevDirty) clearTabDirty(openTab);
+        toast(`已撤销对 ${openTab.doc.name} 的摘抄`, "info");
+      };
+    }
+
+    const oppositeIdx: 0 | 1 = store.activePane === 0 ? 1 : 0;
+    if (isSplit() && store.panes[oppositeIdx] === openTab.id) {
+      const sideLabel = store.activePane === 0 ? "右侧" : "左侧";
+      toast(`已摘抄到${sideLabel} ${openTab.doc.name}`, "success", 4500, [
+        { label: "撤销", onClick: undoFn },
+      ]);
+    } else {
+      toast(`已摘抄到 ${openTab.doc.name}`, "success", 5200, [
+        { label: "查看", onClick: () => switchDocTab(openTab.id) },
+        { label: "撤销", onClick: undoFn },
+      ]);
+    }
+    return;
+  }
+
+  if (!target.path) {
+    toast("目标文档路径无效", "error");
+    return;
+  }
+
+  const formatted = formatExcerptForTarget(payload, target.docKind, { plainText });
+  try {
+    const res = await api.excerptAppend({
+      path: target.path,
+      createIfMissing: Boolean(
+        target.createIfMissing || target.kind === "default-book"
+      ),
+      ...formatted,
+    });
+    void refreshPrefs();
+    toast(`已摘抄到 ${res.name}`, "success", 5200, [
+      {
+        label: "打开",
+        onClick: () => {
+          void api
+            .open(res.path)
+            .then((doc) => {
+              openDocInTab(doc);
+              void refreshPrefs();
+            })
+            .catch((e) => toast(errMsg(e), "error"));
+        },
+      },
+      {
+        label: "撤销",
+        onClick: () => {
+          const nowOpen = findTabByPath(res.path);
+          if (nowOpen) {
+            toast("文件已在标签页打开，请在编辑器中撤销", "info");
+            return;
+          }
+          void api
+            .excerptUndo(res.undoToken)
+            .then(() => {
+              void refreshPrefs();
+              toast(`已撤销对 ${res.name} 的摘抄`, "info");
+            })
+            .catch((e) => toast(errMsg(e), "error"));
+        },
+      },
+    ]);
+  } catch (e) {
+    toast(errMsg(e), "error");
+  }
+}
+
+function executeExcerptToNewDoc(
+  payload: ExcerptPayload,
+  kind: WritableExcerptKind,
+  plainText: boolean
+): void {
+  const formatted = formatExcerptForTarget(payload, kind, { plainText });
+  const name = uniqueUntitledName(kind);
+  const doc: Doc =
+    kind === "md"
+      ? { kind: "md", name, path: "", markdown: formatted.markdown ?? "" }
+      : kind === "docx"
+        ? {
+            kind: "docx",
+            name,
+            path: "",
+            blocks: formatted.blocks ?? [{ orig: -1, type: "p", text: "" }],
+          }
+        : {
+            kind: "text",
+            name,
+            path: "",
+            text: formatted.text ?? "",
+            lang: "txt",
+            eol: "lf",
+          };
+  openDocInTab(doc);
+  const t = getActiveTab();
+  if (t) markTabDirty(t, store.activePane);
+  if (kind === "md") activeMd()?.focus();
+  else if (kind === "docx") activeDocx()?.focus();
+  else activeText()?.focus();
+  toast(`已新建 ${name} 并写入摘抄`, "success");
+}
+
+function iconForWritableExcerptKind(kind: WritableExcerptKind): string {
+  if (kind === "md") return ICONS.md;
+  if (kind === "docx") return ICONS.doc;
+  return ICONS.codeFile;
+}
+
+function buildLocalExcerptMenuItems(
+  sourceTab: DocTab,
+  selText: string,
+  selHtml?: string
+): MenuItem[] {
+  if (!selText.trim()) return [];
+  const payload: ExcerptPayload = {
+    text: selText,
+    html: selHtml || undefined,
+    source: buildSourceForTab(sourceTab),
+  };
+  const targets = buildExcerptTargets({
+    tabs: store.tabs,
+    panes: store.panes,
+    activePane: store.activePane,
+    recent: store.prefs.recent,
+    prefs: store.prefs,
+    sourceTabId: sourceTab.id,
+    sourcePath: sourceTab.doc?.path,
+  });
+  const plainText = Boolean(store.prefs.excerptPlainText);
+  const openTargets = targets.filter((t) => t.kind === "tab");
+  const bookTargets = targets.filter((t) => t.kind === "default-book");
+  const recentTargets = targets.filter((t) => t.kind === "recent").slice(0, 6);
+
+  const children: MenuItem[] = [];
+  for (const t of openTargets) {
+    children.push({
+      label: t.badge ? `${t.label}（${t.badge}）` : t.label,
+      icon: iconForWritableExcerptKind(t.docKind),
+      title: t.path,
+      onSelect: () => {
+        void executeExcerptToTarget(payload, t, Boolean(store.prefs.excerptPlainText));
+      },
+    });
+  }
+  if (openTargets.length > 0 && (bookTargets.length > 0 || recentTargets.length > 0)) {
+    children.push({ type: "sep" });
+  }
+  for (const t of bookTargets) {
+    children.push({
+      label: t.badge ? `${t.label}（${t.badge}）` : t.label,
+      icon: iconForWritableExcerptKind(t.docKind),
+      title: t.path,
+      onSelect: () => {
+        void executeExcerptToTarget(payload, t, Boolean(store.prefs.excerptPlainText));
+      },
+    });
+  }
+  if (bookTargets.length > 0 && recentTargets.length > 0) {
+    children.push({ type: "sep" });
+  }
+  for (const t of recentTargets) {
+    children.push({
+      label: t.label,
+      icon: iconForWritableExcerptKind(t.docKind),
+      title: t.path,
+      onSelect: () => {
+        void executeExcerptToTarget(payload, t, Boolean(store.prefs.excerptPlainText));
+      },
+    });
+  }
+  if (openTargets.length > 0 || bookTargets.length > 0 || recentTargets.length > 0) {
+    children.push({ type: "sep" });
+  }
+  children.push(
+    {
+      label: "新建 Markdown 并写入",
+      icon: ICONS.md,
+      onSelect: () => {
+        executeExcerptToNewDoc(payload, "md", plainText);
+      },
+    },
+    {
+      label: "更多目标…",
+      icon: ICONS.excerpt,
+      onSelect: () => {
+        openExcerptModalForPayload(payload, sourceTab);
+      },
+    },
+    { type: "sep" },
+    {
+      label: "附带来源出处",
+      checked: !store.prefs.excerptPlainText,
+      onSelect: () => {
+        void toggleExcerptPlainPref();
+      },
+    }
+  );
+
+  return [{ type: "sep" }, { label: "摘抄到", icon: ICONS.excerpt, children }];
+}
+
 const webDocsSidebar = createWebDocsSidebar({
   containerEl: sbWebPaneEl,
   onOpenUrl: (url, opts) =>
@@ -3204,9 +4347,7 @@ const webDocsSidebar = createWebDocsSidebar({
   onOpenNewUrlModal: () => void openWebUrlDialog(),
   onCreateGroup: async (name, color) => {
     try {
-      const res = await api.createWebDocGroup({ name, color });
-      store.webDocs = res.library;
-      refreshAllWebChrome();
+      const res = await createWebDocGroupAndRefresh(name, color);
       toast(`已创建分组“${res.group.name}”`, "success");
     } catch (e) {
       toast(errMsg(e), "error");
@@ -3214,37 +4355,16 @@ const webDocsSidebar = createWebDocsSidebar({
   },
   onRenameGroup: async (group, name) => {
     try {
-      const res = await api.updateWebDocGroup({ id: group.id, name });
-      store.webDocs = res.library;
-      refreshAllWebChrome();
+      await renameWebDocGroupAndRefresh(group.id, name);
     } catch (e) {
       toast(errMsg(e), "error");
     }
   },
   onRecolorGroup: async (group, color) => {
-    try {
-      const res = await api.updateWebDocGroup({ id: group.id, color });
-      store.webDocs = res.library;
-      refreshAllWebChrome();
-    } catch (e) {
-      toast(errMsg(e), "error");
-    }
+    await recolorScopedGroup("web", group, color);
   },
   onDeleteGroup: async (group) => {
-    const resDlg = await confirmDialog({
-      title: "删除分组",
-      message: `确定删除分组“${group.name}”吗？其中的文档记录将保留在“未归类”中。`,
-      confirmLabel: "删除",
-      cancelLabel: "取消",
-      danger: true,
-    });
-    if (resDlg !== "confirm") return;
-    try {
-      store.webDocs = await api.deleteWebDocGroup(group.id);
-      refreshAllWebChrome();
-    } catch (e) {
-      toast(errMsg(e), "error");
-    }
+    await confirmDeleteScopedGroup("web", group);
   },
   onEditItem: (item) => openEditWebDocModal(item),
   onTogglePin: async (item) => {
@@ -3662,6 +4782,8 @@ function renderWelcomeInto(container: HTMLElement, paneIdx: 0 | 1): void {
   renderWelcome(container, {
     recent: store.prefs.recent,
     recentFolders: store.prefs.recentFolders,
+    docGroups: store.prefs.recentGroups ?? [],
+    folderGroups: store.prefs.recentFolderGroups ?? [],
     webDocs: store.webDocs.items,
     webGroups: store.webDocs.groups,
     onOpen: () => {
@@ -3732,6 +4854,27 @@ function renderWelcomeInto(container: HTMLElement, paneIdx: 0 | 1): void {
     onRemoveRecentFolder: (path) => void removeRecentFolderItem(path),
     onClearRecent: () => void clearAllRecent(),
     onClearRecentFolders: () => void clearAllRecentFolders(),
+    onSetRecentGroup: (path, groupId) => {
+      void setDocGroup(path, groupId);
+    },
+    onSetRecentFolderGroup: (path, groupId) => {
+      void setFolderGroup(path, groupId);
+    },
+    onCreateGroup: (scope) => {
+      void promptCreateScopedGroup(scope);
+    },
+    onRenameGroup: (scope, groupId) => {
+      const group = findGroupInScope(scope, groupId);
+      if (group) void promptRenameScopedGroup(scope, group);
+    },
+    onRecolorGroup: (scope, groupId, color) => {
+      const group = findGroupInScope(scope, groupId);
+      if (group) void recolorScopedGroup(scope, group, color);
+    },
+    onDeleteGroup: (scope, groupId) => {
+      const group = findGroupInScope(scope, groupId);
+      if (group) void confirmDeleteScopedGroup(scope, group);
+    },
   });
 }
 
@@ -4274,6 +5417,15 @@ function openMdContextMenu(
       }
     );
   }
+  const excerptSelHtml =
+    !isSourceCtx && !codeLangInput ? serializeSelectionHtml(rt.bodyEl) : undefined;
+  items.push(
+    ...buildLocalExcerptMenuItems(
+      tab,
+      sanitizePaperClipboardText(selText),
+      excerptSelHtml || undefined
+    )
+  );
   openMenu({ x: e.clientX, y: e.clientY }, items);
 }
 
@@ -4419,6 +5571,7 @@ function openTextContextMenu(
       },
     }
   );
+  items.push(...buildLocalExcerptMenuItems(tab, selText));
   openMenu({ x: e.clientX, y: e.clientY }, items);
 }
 
@@ -4539,6 +5692,14 @@ function mountPane(rt: PaneRuntime, tab: DocTab | null): void {
             }
           );
         }
+        const excerptSelHtml = serializeSelectionHtml(rt.bodyEl);
+        items.push(
+          ...buildLocalExcerptMenuItems(
+            tab,
+            sanitizePaperClipboardText(selText),
+            excerptSelHtml || undefined
+          )
+        );
         openMenu({ x: e.clientX, y: e.clientY }, items);
       },
     });
@@ -4810,6 +5971,7 @@ function reconcilePanes(): void {
   syncChrome();
   renderDocTabs();
   syncFolderSidebarTabs();
+  scheduleSyncNativeExcerptMenu();
 }
 
 function focusPane(paneIdx: 0 | 1): void {
@@ -5212,6 +6374,12 @@ function renderDocTabs(): void {
                     .then(() => toast("已复制文件路径", "success"))
                     .catch((err) => toast(errMsg(err), "error"));
                 },
+              },
+              { type: "sep" },
+              {
+                label: "归类到分组",
+                icon: ICONS.tag,
+                children: buildDocGroupSubmenuItems(doc.path, doc.name, doc.kind),
               }
             );
           }
@@ -5228,6 +6396,7 @@ function renderDocTabs(): void {
     }
   }
   syncBrandLogoDrawer();
+  scheduleSyncNativeExcerptMenu();
 }
 
 function openNewStartTab(): void {
@@ -6011,13 +7180,18 @@ async function refreshPrefs(): Promise<void> {
     const prev = JSON.stringify({
       recent: store.prefs.recent,
       recentFolders: store.prefs.recentFolders,
+      recentGroups: store.prefs.recentGroups ?? [],
+      recentFolderGroups: store.prefs.recentFolderGroups ?? [],
     });
     store.prefs = await api.getPrefs();
     applyAppearance(store.prefs);
     folderSidebar.setRecentFolders(store.prefs.recentFolders);
+    scheduleSyncNativeExcerptMenu();
     const next = JSON.stringify({
       recent: store.prefs.recent,
       recentFolders: store.prefs.recentFolders,
+      recentGroups: store.prefs.recentGroups ?? [],
+      recentFolderGroups: store.prefs.recentFolderGroups ?? [],
     });
     if (next !== prev) {
       refreshOpenWelcomes();
@@ -6035,6 +7209,8 @@ async function toggleRecentPopover(fromKeyboard = false): Promise<void> {
   const prev = JSON.stringify({
     recent: store.prefs.recent,
     recentFolders: store.prefs.recentFolders,
+    recentGroups: store.prefs.recentGroups ?? [],
+    recentFolderGroups: store.prefs.recentFolderGroups ?? [],
   });
   try {
     const [prefsRes, webDocsRes] = await Promise.all([
@@ -6054,6 +7230,8 @@ async function toggleRecentPopover(fromKeyboard = false): Promise<void> {
     const next = JSON.stringify({
       recent: store.prefs.recent,
       recentFolders: store.prefs.recentFolders,
+      recentGroups: store.prefs.recentGroups ?? [],
+      recentFolderGroups: store.prefs.recentFolderGroups ?? [],
     });
     if (next !== prev) {
       refreshOpenWelcomes();
@@ -6070,6 +7248,8 @@ async function toggleRecentPopover(fromKeyboard = false): Promise<void> {
   openRecentPopover(btnRecent, {
     items: store.prefs.recent,
     folders: store.prefs.recentFolders,
+    docGroups: store.prefs.recentGroups ?? [],
+    folderGroups: store.prefs.recentFolderGroups ?? [],
     webDocs: store.webDocs.items,
     webGroups: store.webDocs.groups,
     currentPath: store.doc?.kind === "web" ? undefined : store.doc?.path || undefined,
@@ -6156,6 +7336,13 @@ async function toggleRecentPopover(fromKeyboard = false): Promise<void> {
     },
     onOpenDialog: () => void openDialog(),
     onOpenFolderDialog: () => void openFolderDialog(),
+    onSetRecentGroup: (path, groupId) => setDocGroup(path, groupId),
+    onSetRecentFolderGroup: (path, groupId) => setFolderGroup(path, groupId),
+    onCreateGroup: (scope) => promptCreateScopedGroup(scope),
+    onRenameGroup: (scope, group) => promptRenameScopedGroup(scope, group),
+    onRecolorGroup: (scope, group, color) =>
+      recolorScopedGroup(scope, group, color),
+    onDeleteGroup: (scope, group) => confirmDeleteScopedGroup(scope, group),
     onClose: () => {
       btnRecent.classList.remove("active");
       btnRecent.setAttribute("aria-expanded", "false");
@@ -7064,6 +8251,13 @@ nameText.oncontextmenu = (e) => {
         },
       }
     );
+    if (doc.kind !== "web") {
+      items.push({
+        label: "归类到分组",
+        icon: ICONS.tag,
+        children: buildDocGroupSubmenuItems(doc.path, doc.name, doc.kind),
+      });
+    }
   }
   openMenu({ x: e.clientX, y: e.clientY }, items);
 };
@@ -7904,6 +9098,10 @@ window.addEventListener(
       e.preventDefault();
       e.stopImmediatePropagation();
       applyZoom(100, true);
+    } else if (k === "e" && e.shiftKey && !e.altKey) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      void triggerExcerptFromActiveTab();
     } else if (
       k === "e" &&
       !e.shiftKey &&
@@ -8050,6 +9248,9 @@ window.addEventListener(
       break;
     case "web-history":
       void openWebHistoryDialog();
+      break;
+    case "excerpt":
+      triggerExcerptFromActiveTab();
       break;
     case "recent":
       void toggleRecentPopover(true);
@@ -8579,7 +9780,9 @@ Promise.all([
         theme: "system",
         zoom: 100,
         recent: [],
+        recentGroups: [],
         recentFolders: [],
+        recentFolderGroups: [],
       })
     ),
   api.state(),
@@ -8623,6 +9826,7 @@ Promise.all([
     for (const p of pending.paths) await openPendingPath(p);
     for (const u of pending.urls ?? []) await openPendingUrl(u);
     if (store.tabs.length === 0) welcome();
+    scheduleSyncNativeExcerptMenu();
     void drainPendingOpens();
   })
   .catch((e) => {

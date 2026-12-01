@@ -682,6 +682,8 @@ static void gofficeSetupMainMenu(GOfficeAppDelegate *delegate) {
     gEditPasteItem = gofficeAddMenuItem(editMenu, @"粘贴", @selector(pageyMenuEditDispatch:), delegate, @"", 0, @"paste");
     gEditSelectAllItem = gofficeAddMenuItem(editMenu, @"全选", @selector(pageyMenuEditDispatch:), delegate, @"", 0, @"select-all");
     [editMenu addItem:[NSMenuItem separatorItem]];
+    gofficeAddMenuItem(editMenu, @"摘抄选中内容", @selector(pageyMenuDispatch:), delegate, @"e", NSEventModifierFlagCommand | NSEventModifierFlagShift, @"excerpt");
+    [editMenu addItem:[NSMenuItem separatorItem]];
     gofficeAddMenuItem(editMenu, @"查找", @selector(pageyMenuDispatch:), delegate, @"f", NSEventModifierFlagCommand, @"find");
     gofficeAddMenuItem(editMenu, @"查找与替换", @selector(pageyMenuDispatch:), delegate, @"f", NSEventModifierFlagCommand | NSEventModifierFlagOption, @"replace");
 

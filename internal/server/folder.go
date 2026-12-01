@@ -319,3 +319,111 @@ func (s *server) handleRecentFoldersRemove(w http.ResponseWriter, r *http.Reques
 	}
 	writeJSON(w, http.StatusOK, s.prefs.RemoveRecentFolder(body.Path, body.All))
 }
+
+// POST /api/recent-folders/group {path, groupId} → Prefs
+func (s *server) handleRecentFolderGroup(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Path    string `json:"path"`
+		GroupID string `json:"groupId"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	path := strings.TrimSpace(body.Path)
+	groupID := strings.TrimSpace(body.GroupID)
+	if path == "" {
+		writeErrMsg(w, http.StatusBadRequest, "missing path")
+		return
+	}
+	if !filepath.IsAbs(path) {
+		writeErrMsg(w, http.StatusBadRequest, "path must be absolute")
+		return
+	}
+	path = filepath.Clean(path)
+	if !s.checkPath(w, path, false) {
+		return
+	}
+	if groupID != "" && !s.prefs.HasRecentFolderGroup(groupID) {
+		writeWebDocsErr(w, ErrGroupNotFound)
+		return
+	}
+
+	if !s.prefs.hasRecentFolder(path) {
+		info, err := os.Stat(path)
+		if err != nil {
+			if os.IsNotExist(err) {
+				writeErrMsg(w, http.StatusNotFound, "文件夹不存在")
+				return
+			}
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		if !info.IsDir() {
+			writeErrMsg(w, http.StatusBadRequest, "path is not a directory")
+			return
+		}
+	}
+
+	writeJSON(w, http.StatusOK, s.prefs.SetRecentFolderGroup(path, groupID))
+}
+
+// POST /api/recent-folders/groups/create {"name", "color"?} → {"group", "prefs"}
+func (s *server) handleRecentFolderGroupCreate(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Name  string `json:"name"`
+		Color string `json:"color"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	grp, prefs, err := s.prefs.CreateRecentFolderGroup(body.Name, body.Color)
+	if err != nil {
+		writeWebDocsErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"group": grp,
+		"prefs": prefs,
+	})
+}
+
+// POST /api/recent-folders/groups/update {"id", "name"?, "color"?} → {"group", "prefs"}
+func (s *server) handleRecentFolderGroupUpdate(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ID    string  `json:"id"`
+		Name  *string `json:"name"`
+		Color *string `json:"color"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	grp, prefs, err := s.prefs.UpdateRecentFolderGroup(body.ID, body.Name, body.Color)
+	if err != nil {
+		writeWebDocsErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"group": grp,
+		"prefs": prefs,
+	})
+}
+
+// POST /api/recent-folders/groups/delete {"id"} → Prefs
+func (s *server) handleRecentFolderGroupDelete(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ID string `json:"id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	prefs, err := s.prefs.DeleteRecentFolderGroup(body.ID)
+	if err != nil {
+		writeWebDocsErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, prefs)
+}
