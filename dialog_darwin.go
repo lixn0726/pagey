@@ -9,6 +9,7 @@ package main
 // Implemented in dialog_darwin.m. Both return a malloc'd UTF-8 path or NULL
 // on cancel, and must be called on the GUI (main) thread.
 char *GOfficeOpenDialog(void);
+char *GOfficeOpenFolderDialog(void);
 char *GOfficeSaveDialog(const char *defaultName);
 char *GOfficeReadClipboardImagePaths(void);
 void *GOfficeReadClipboardImage(char **outName, char **outExt, size_t *outLen);
@@ -46,6 +47,17 @@ import (
 // Returns the selected path, or "" if the user cancelled.
 func nativeOpenDialog() string {
 	c := C.GOfficeOpenDialog()
+	if c == nil {
+		return ""
+	}
+	defer C.free(unsafe.Pointer(c))
+	return C.GoString(c)
+}
+
+// nativeOpenFolderDialog shows an NSOpenPanel configured to select a folder.
+// Returns the selected directory path, or "" if the user cancelled.
+func nativeOpenFolderDialog() string {
+	c := C.GOfficeOpenFolderDialog()
 	if c == nil {
 		return ""
 	}
@@ -174,6 +186,8 @@ func nativeSetAppIcon() {
 var (
 	openFileMu      sync.Mutex
 	openFileHandler func(string)
+	openURLMu       sync.Mutex
+	openURLHandler  func(string)
 )
 
 // nativeInitAppDelegate installs GOffice's NSApplicationDelegate so macOS
@@ -183,6 +197,14 @@ func nativeInitAppDelegate(onOpen func(string)) {
 	openFileHandler = onOpen
 	openFileMu.Unlock()
 	C.GOfficeInitAppDelegate()
+}
+
+// nativeSetOpenURLHandler registers (or clears when nil) the Go callback for
+// custom scheme / HTTP(S) URLs delivered via application:openURLs:.
+func nativeSetOpenURLHandler(onOpenURL func(string)) {
+	openURLMu.Lock()
+	openURLHandler = onOpenURL
+	openURLMu.Unlock()
 }
 
 //export gofficeOnOpenFile
@@ -196,6 +218,20 @@ func gofficeOnOpenFile(cpath *C.char) {
 	openFileMu.Unlock()
 	if fn != nil {
 		fn(path)
+	}
+}
+
+//export gofficeOnOpenURL
+func gofficeOnOpenURL(curl *C.char) {
+	if curl == nil {
+		return
+	}
+	rawURL := C.GoString(curl)
+	openURLMu.Lock()
+	fn := openURLHandler
+	openURLMu.Unlock()
+	if fn != nil {
+		fn(rawURL)
 	}
 }
 

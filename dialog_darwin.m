@@ -8,6 +8,7 @@
 #include <string.h>
 
 extern void gofficeOnOpenFile(char *path);
+extern void gofficeOnOpenURL(char *url);
 extern void gofficeOnFullScreenChanged(int isFull);
 extern void gofficeOnMenuAction(char *action);
 void GOfficeSetAppIcon(void);
@@ -76,6 +77,23 @@ char *GOfficeOpenDialog(void) {
         if ([types count] > 0) {
             panel.allowedContentTypes = types;
         }
+        if (gofficeRunModalPanel(panel) == NSModalResponseOK) {
+            const char *p = panel.URL.path.UTF8String;
+            return p ? strdup(p) : NULL;
+        }
+        return NULL;
+    }
+}
+
+char *GOfficeOpenFolderDialog(void) {
+    @autoreleasepool {
+        gofficeActivate();
+        NSOpenPanel *panel = [NSOpenPanel openPanel];
+        panel.title = @"打开文件夹";
+        panel.prompt = @"打开";
+        panel.canChooseFiles = NO;
+        panel.canChooseDirectories = YES;
+        panel.allowsMultipleSelection = NO;
         if (gofficeRunModalPanel(panel) == NSModalResponseOK) {
             const char *p = panel.URL.path.UTF8String;
             return p ? strdup(p) : NULL;
@@ -458,10 +476,21 @@ static NSWindow *gofficeTargetWindow(void) {
 - (void)application:(NSApplication *)application openURLs:(NSArray<NSURL *> *)urls {
     @autoreleasepool {
         for (NSURL *url in urls) {
-            if (![url isFileURL]) continue;
-            const char *p = url.path.UTF8String;
-            if (p != NULL && p[0] != '\0') {
-                gofficeOnOpenFile((char *)p);
+            if ([url isFileURL]) {
+                const char *p = url.path.UTF8String;
+                if (p != NULL && p[0] != '\0') {
+                    gofficeOnOpenFile((char *)p);
+                }
+                continue;
+            }
+            NSString *scheme = url.scheme.lowercaseString;
+            if ([scheme isEqualToString:@"pagey"] ||
+                [scheme isEqualToString:@"http"] ||
+                [scheme isEqualToString:@"https"]) {
+                const char *u = url.absoluteString.UTF8String;
+                if (u != NULL && u[0] != '\0') {
+                    gofficeOnOpenURL((char *)u);
+                }
             }
         }
         [application setActivationPolicy:NSApplicationActivationPolicyRegular];
@@ -631,6 +660,9 @@ static void gofficeSetupMainMenu(GOfficeAppDelegate *delegate) {
     gofficeAddMenuItem(fileMenu, @"新建标签页", @selector(pageyMenuDispatch:), delegate, @"t", NSEventModifierFlagCommand, @"new-tab");
     [fileMenu addItem:[NSMenuItem separatorItem]];
     gofficeAddMenuItem(fileMenu, @"打开...", @selector(pageyMenuDispatch:), delegate, @"o", NSEventModifierFlagCommand, @"open");
+    gofficeAddMenuItem(fileMenu, @"打开文件夹...", @selector(pageyMenuDispatch:), delegate, @"o", NSEventModifierFlagCommand | NSEventModifierFlagOption, @"open-folder");
+    gofficeAddMenuItem(fileMenu, @"打开网页...", @selector(pageyMenuDispatch:), delegate, @"l", NSEventModifierFlagCommand, @"open-web-url");
+    gofficeAddMenuItem(fileMenu, @"网页浏览历史", @selector(pageyMenuDispatch:), delegate, @"h", NSEventModifierFlagCommand | NSEventModifierFlagShift, @"web-history");
     gofficeAddMenuItem(fileMenu, @"历史打开文件", @selector(pageyMenuDispatch:), delegate, @"o", NSEventModifierFlagCommand | NSEventModifierFlagShift, @"recent");
     [fileMenu addItem:[NSMenuItem separatorItem]];
     gofficeAddMenuItem(fileMenu, @"保存", @selector(pageyMenuDispatch:), delegate, @"s", NSEventModifierFlagCommand, @"save");
@@ -658,6 +690,9 @@ static void gofficeSetupMainMenu(GOfficeAppDelegate *delegate) {
     gofficeAddMenuItem(viewMenu, @"放大", @selector(pageyMenuDispatch:), delegate, @"=", NSEventModifierFlagCommand, @"zoom-in");
     gofficeAddMenuItem(viewMenu, @"缩小", @selector(pageyMenuDispatch:), delegate, @"-", NSEventModifierFlagCommand, @"zoom-out");
     gofficeAddMenuItem(viewMenu, @"实际大小", @selector(pageyMenuDispatch:), delegate, @"0", NSEventModifierFlagCommand, @"zoom-reset");
+    [viewMenu addItem:[NSMenuItem separatorItem]];
+    gofficeAddMenuItem(viewMenu, @"切换文件侧边栏", @selector(pageyMenuDispatch:), delegate, @"\\", NSEventModifierFlagCommand, @"toggle-folder-sidebar");
+    gofficeAddMenuItem(viewMenu, @"切换网页侧边栏", @selector(pageyMenuDispatch:), delegate, @"l", NSEventModifierFlagCommand | NSEventModifierFlagShift, @"toggle-web-sidebar");
     [viewMenu addItem:[NSMenuItem separatorItem]];
     gofficeAddMenuItem(viewMenu, @"进入全屏", @selector(pageyMenuToggleFullScreen:), delegate, @"f", NSEventModifierFlagCommand | NSEventModifierFlagControl, nil);
 
@@ -756,8 +791,30 @@ void *GOfficeCreateWindow(void) {
     }
 }
 
+@interface PageyRootContainerView : NSView
+@property (nonatomic, retain) NSVisualEffectView *backdropView;
+@property (nonatomic, assign) BOOL hasAppliedAppearance;
+@property (nonatomic, assign) BOOL lastOpaque;
+@property (nonatomic, assign) double lastRadius;
+@end
+
+@implementation PageyRootContainerView
+- (void)dealloc {
+    [_backdropView release];
+    _backdropView = nil;
+    [super dealloc];
+}
+@end
+
 static NSView *gofficeFindWKWebView(NSView *view) {
     if (view == nil) return nil;
+    Class overlayCls = NSClassFromString(@"PageyWebTabOverlayContainer");
+    if (overlayCls != Nil && [view isKindOfClass:overlayCls]) {
+        return nil;
+    }
+    if ([view isKindOfClass:[NSVisualEffectView class]]) {
+        return nil;
+    }
     Class wkCls = NSClassFromString(@"WKWebView");
     if (wkCls != Nil && [view isKindOfClass:wkCls]) {
         return view;
@@ -771,38 +828,87 @@ static NSView *gofficeFindWKWebView(NSView *view) {
     return nil;
 }
 
+static NSView *gofficeFindOverlayContainer(NSView *contentView) {
+    if (contentView == nil) return nil;
+    Class overlayCls = NSClassFromString(@"PageyWebTabOverlayContainer");
+    if (overlayCls == Nil) return nil;
+    for (NSView *sub in contentView.subviews) {
+        if ([sub isKindOfClass:overlayCls]) {
+            return sub;
+        }
+    }
+    if (contentView.superview != nil) {
+        for (NSView *sub in contentView.superview.subviews) {
+            if (sub != contentView && [sub isKindOfClass:overlayCls]) {
+                return sub;
+            }
+        }
+    }
+    return nil;
+}
+
 static void gofficeSyncWindowAppearance(NSWindow *win) {
     if (win == nil) return;
     double radius = ((win.styleMask & NSWindowStyleMaskFullScreen) != 0) ? 0.0 : gWindowCornerRadius;
-    if (win.contentView != nil) {
-        win.contentView.wantsLayer = YES;
-        win.contentView.layer.masksToBounds = YES;
-        win.contentView.layer.cornerRadius = radius;
-    }
     NSView *wkView = gofficeFindWKWebView(win.contentView);
+    if (![win.contentView isKindOfClass:[PageyRootContainerView class]] && wkView != nil) {
+        [wkView retain];
+        NSView *overlay = gofficeFindOverlayContainer(win.contentView);
+        if (overlay != nil) {
+            [overlay retain];
+            [overlay removeFromSuperview];
+        }
+        if (wkView != win.contentView) {
+            [wkView removeFromSuperview];
+        }
+        PageyRootContainerView *root = [[PageyRootContainerView alloc] initWithFrame:win.contentView.frame];
+        root.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        [win setContentView:root];
+        wkView.frame = root.bounds;
+        wkView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        [root addSubview:wkView];
+        if (overlay != nil) {
+            overlay.frame = root.bounds;
+            overlay.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+            [root addSubview:overlay positioned:NSWindowAbove relativeTo:wkView];
+            [overlay release];
+        }
+        [wkView release];
+        [root release];
+    }
+
+    PageyRootContainerView *root = [win.contentView isKindOfClass:[PageyRootContainerView class]]
+        ? (PageyRootContainerView *)win.contentView
+        : nil;
+    if (win.contentView != nil) {
+        if (radius > 0.5) {
+            win.contentView.wantsLayer = YES;
+            win.contentView.layer.masksToBounds = YES;
+            win.contentView.layer.cornerRadius = radius;
+        } else if (win.contentView.wantsLayer || win.contentView.layer != nil) {
+            win.contentView.layer.cornerRadius = 0.0;
+            win.contentView.layer.masksToBounds = NO;
+        }
+    }
+
     if (gWindowOpacity < 0.995) {
-        if (![win.contentView isKindOfClass:[NSVisualEffectView class]] && wkView != nil && win.contentView == wkView) {
-            [wkView retain];
-            NSVisualEffectView *fx = [[NSVisualEffectView alloc] initWithFrame:win.contentView.frame];
-            fx.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-            fx.blendingMode = NSVisualEffectBlendingModeBehindWindow;
-            fx.material = NSVisualEffectMaterialPopover;
-            fx.state = NSVisualEffectStateActive;
-            fx.wantsLayer = YES;
-            fx.layer.masksToBounds = YES;
-            fx.layer.cornerRadius = radius;
-            wkView.frame = fx.bounds;
-            wkView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-            [win setContentView:fx];
-            [fx addSubview:wkView];
-            [wkView release];
-            [fx release];
-        } else if ([win.contentView isKindOfClass:[NSVisualEffectView class]]) {
-            NSVisualEffectView *fx = (NSVisualEffectView *)win.contentView;
-            fx.state = NSVisualEffectStateActive;
-            fx.wantsLayer = YES;
-            fx.layer.masksToBounds = YES;
-            fx.layer.cornerRadius = radius;
+        if (root != nil) {
+            if (root.backdropView == nil) {
+                NSVisualEffectView *fx = [[NSVisualEffectView alloc] initWithFrame:root.bounds];
+                fx.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+                fx.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+                fx.material = NSVisualEffectMaterialPopover;
+                fx.state = NSVisualEffectStateActive;
+                root.backdropView = fx;
+                [fx release];
+            } else {
+                root.backdropView.frame = root.bounds;
+                root.backdropView.state = NSVisualEffectStateActive;
+            }
+            if (root.backdropView.superview != root) {
+                NSView *rel = (wkView != nil && wkView.superview == root) ? wkView : nil;
+                [root addSubview:root.backdropView positioned:NSWindowBelow relativeTo:rel];
+            }
         }
         win.opaque = NO;
         win.backgroundColor = [NSColor clearColor];
@@ -810,11 +916,12 @@ static void gofficeSyncWindowAppearance(NSWindow *win) {
             [wkView setValue:@NO forKey:@"drawsBackground"];
         }
     } else {
+        if (root != nil && root.backdropView != nil) {
+            [root.backdropView removeFromSuperview];
+            root.backdropView = nil;
+        }
         if (wkView != nil) {
             [wkView setValue:@YES forKey:@"drawsBackground"];
-        }
-        if ([win.contentView isKindOfClass:[NSVisualEffectView class]]) {
-            ((NSVisualEffectView *)win.contentView).state = NSVisualEffectStateInactive;
         }
         if (radius > 0.5) {
             win.opaque = NO;
@@ -824,7 +931,15 @@ static void gofficeSyncWindowAppearance(NSWindow *win) {
             win.backgroundColor = [NSColor windowBackgroundColor];
         }
     }
-    [win invalidateShadow];
+
+    if (root == nil || !root.hasAppliedAppearance || root.lastOpaque != win.opaque || fabs(root.lastRadius - radius) > 0.1) {
+        [win invalidateShadow];
+        if (root != nil) {
+            root.hasAppliedAppearance = YES;
+            root.lastOpaque = win.opaque;
+            root.lastRadius = radius;
+        }
+    }
 }
 
 void GOfficeConfigureWindow(void *nsWindow) {

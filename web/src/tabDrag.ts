@@ -4,6 +4,7 @@ export interface TabDragCallbacks {
   canSplit(tabId: string): boolean;
   onReorder(tabId: string, targetIndex: number): void;
   onSplit(tabId: string, side: SplitSide): void;
+  onDragStateChange?(active: boolean): void;
 }
 
 export interface TabDragHandle {
@@ -289,6 +290,7 @@ export function createTabDragController(
 
   function beginDrag(s: DragSession, clientX: number, clientY: number): void {
     s.active = true;
+    callbacks.onDragStateChange?.(true);
     s.sourceEl.classList.add("is-dragging");
     const barRect = tabBarEl.getBoundingClientRect();
     s.barRect = barRect;
@@ -334,6 +336,7 @@ export function createTabDragController(
     s.ghostEl?.remove();
     s.indicatorEl?.remove();
     hideSplitPreview();
+    if (s.active) callbacks.onDragStateChange?.(false);
   }
 
   function flushDragFrame(): void {

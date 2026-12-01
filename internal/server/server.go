@@ -40,6 +40,8 @@ type Hooks struct {
 	Dispatch func(func())
 	// OpenDialog shows a file-open panel; "" means cancelled.
 	OpenDialog func() (string, error)
+	// OpenFolderDialog shows a folder-open panel; "" means cancelled.
+	OpenFolderDialog func() (string, error)
 	// OpenImageDialog shows an image-picker panel; nil/empty means cancelled.
 	OpenImageDialog func() ([]string, error)
 	// SaveDialog shows a save-as panel seeded with a file name; "" means cancelled.
@@ -69,15 +71,84 @@ type Hooks struct {
 	SetWindowCornerRadius func(radius float64)
 	// RevealFile reveals path in the OS file manager (e.g. Finder on macOS).
 	RevealFile func(path string) error
+	// DrainPendingWebOpens atomically returns and clears pending pagey:// URL
+	// opens queued by OS URL-scheme events.
+	DrainPendingWebOpens func() []PendingWebOpen
+	// OpenExternalURL opens an http/https URL in the OS default browser.
+	OpenExternalURL func(string) error
+	// WebTabs wires embedded native WebTab child webviews into the server.
+	WebTabs *WebTabHooks
+}
+
+// PendingWebOpen represents a queued external web URL open (e.g. from pagey://).
+type PendingWebOpen struct {
+	URL   string `json:"url"`
+	Group string `json:"group,omitempty"`
+	Title string `json:"title,omitempty"`
+}
+
+// WebTabBounds positions and shows/hides an embedded native WebTab view.
+type WebTabBounds struct {
+	TabID   string  `json:"tabId"`
+	X       float64 `json:"x"`
+	Y       float64 `json:"y"`
+	Width   float64 `json:"width"`
+	Height  float64 `json:"height"`
+	Visible bool    `json:"visible"`
+}
+
+// WebTabOpenReq opens an embedded native WebTab view with optional initial bounds.
+type WebTabOpenReq struct {
+	TabID     string  `json:"tabId"`
+	URL       string  `json:"url"`
+	HasBounds bool    `json:"hasBounds,omitempty"`
+	X         float64 `json:"x,omitempty"`
+	Y         float64 `json:"y,omitempty"`
+	Width     float64 `json:"width,omitempty"`
+	Height    float64 `json:"height,omitempty"`
+	Visible   bool    `json:"visible,omitempty"`
+}
+
+// WebTabAction triggers an imperative action on an embedded native WebTab view.
+type WebTabAction struct {
+	TabID     string  `json:"tabId"`
+	Action    string  `json:"action"`
+	URL       string  `json:"url,omitempty"`
+	Zoom      float64 `json:"zoom,omitempty"`
+	Query     string  `json:"query,omitempty"`
+	Backwards bool    `json:"backwards,omitempty"`
+}
+
+// WebTabHooks provides native WebTab lifecycle and control callbacks.
+type WebTabHooks struct {
+	Open       func(req WebTabOpenReq) error
+	SetBounds  func(bounds WebTabBounds) error
+	Action     func(act WebTabAction) error
+	SetSuspend func(suspended bool) (map[string]string, error)
 }
 
 type server struct {
 	mu  sync.Mutex
 	cur *office.Doc
 
-	headless bool
-	hooks    Hooks
-	prefs    *PrefsStore
+	headless     bool
+	embedMode    bool
+	validatePath func(path string, write bool) error
+	hooks        Hooks
+	prefs        *PrefsStore
+	webdocs      *WebDocsStore
+	webhistory   *WebHistoryStore
+}
+
+// Options configures a GOffice HTTP server instance.
+type Options struct {
+	Headless         bool
+	Initial          *office.Doc
+	Hooks            Hooks
+	PrefsPath        string
+	DisablePrefsFile bool
+	EmbedMode        bool
+	ValidatePath     func(path string, write bool) error
 }
 
 // New returns an http.Handler serving /api/* plus the embedded frontend in
@@ -88,11 +159,46 @@ func New(dist fs.FS, headless bool, initial *office.Doc, hooks Hooks) http.Handl
 }
 
 func newWithPrefs(dist fs.FS, headless bool, initial *office.Doc, hooks Hooks, prefsPath string) http.Handler {
-	prefs := newPrefsStore(prefsPath)
-	if initial != nil && initial.Path != "" {
-		prefs.AddRecent(initial)
+	return NewWithOptions(dist, Options{
+		Headless:  headless,
+		Initial:   initial,
+		Hooks:     hooks,
+		PrefsPath: prefsPath,
+	})
+}
+
+// NewWithOptions returns an http.Handler configured via opts.
+func NewWithOptions(dist fs.FS, opts Options) http.Handler {
+	prefsPath := ""
+	if !opts.DisablePrefsFile {
+		if opts.PrefsPath != "" {
+			prefsPath = opts.PrefsPath
+		} else {
+			prefsPath = defaultPrefsPath()
+		}
 	}
-	s := &server{headless: headless, hooks: hooks, cur: initial, prefs: prefs}
+	prefs := newPrefsStore(prefsPath)
+	webdocsPath := ""
+	webhistoryPath := ""
+	if prefsPath != "" {
+		webdocsPath = filepath.Join(filepath.Dir(prefsPath), "webdocs.json")
+		webhistoryPath = filepath.Join(filepath.Dir(prefsPath), "webhistory.json")
+	}
+	webdocs := NewWebDocsStore(webdocsPath)
+	webhistory := NewWebHistoryStore(webhistoryPath, prefs.WebHistoryRetentionDays())
+	if opts.Initial != nil && opts.Initial.Path != "" {
+		prefs.AddRecent(opts.Initial)
+	}
+	s := &server{
+		headless:     opts.Headless,
+		embedMode:    opts.EmbedMode,
+		validatePath: opts.ValidatePath,
+		hooks:        opts.Hooks,
+		cur:          opts.Initial,
+		prefs:        prefs,
+		webdocs:      webdocs,
+		webhistory:   webhistory,
+	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/state", s.handleState)
@@ -107,10 +213,13 @@ func newWithPrefs(dist fs.FS, headless bool, initial *office.Doc, hooks Hooks, p
 	mux.HandleFunc("POST /api/bg-image-pick", s.handleBgImagePick)
 	mux.HandleFunc("DELETE /api/bg-image", s.handleBgImageDelete)
 	mux.HandleFunc("POST /api/recent/remove", s.handleRecentRemove)
+	mux.HandleFunc("POST /api/recent-folders/remove", s.handleRecentFoldersRemove)
 	mux.HandleFunc("POST /api/rename", s.handleRename)
 	mux.HandleFunc("POST /api/reveal", s.handleReveal)
 	mux.HandleFunc("POST /api/title", s.handleTitle)
 	mux.HandleFunc("POST /api/dialog-open", s.handleDialogOpen)
+	mux.HandleFunc("POST /api/dialog-open-folder", s.handleDialogOpenFolder)
+	mux.HandleFunc("POST /api/folder/list", s.handleFolderList)
 	mux.HandleFunc("POST /api/spawn", s.handleSpawn)
 	mux.HandleFunc("POST /api/import-temp", s.handleImportTemp)
 	mux.HandleFunc("POST /api/open", s.handleOpen)
@@ -124,6 +233,22 @@ func newWithPrefs(dist fs.FS, headless bool, initial *office.Doc, hooks Hooks, p
 	mux.HandleFunc("POST /api/md-image-pick", s.handleMdImagePick)
 	mux.HandleFunc("GET /api/clipboard", s.handleClipboardGet)
 	mux.HandleFunc("POST /api/clipboard", s.handleClipboardSet)
+	mux.HandleFunc("GET /api/webdocs", s.handleWebDocsGet)
+	mux.HandleFunc("POST /api/webdocs/visit", s.handleWebDocsVisit)
+	mux.HandleFunc("POST /api/webdocs/update", s.handleWebDocsUpdate)
+	mux.HandleFunc("POST /api/webdocs/delete", s.handleWebDocsDelete)
+	mux.HandleFunc("POST /api/webdocs/groups/create", s.handleWebDocsGroupCreate)
+	mux.HandleFunc("POST /api/webdocs/groups/update", s.handleWebDocsGroupUpdate)
+	mux.HandleFunc("POST /api/webdocs/groups/delete", s.handleWebDocsGroupDelete)
+	mux.HandleFunc("GET /api/webhistory", s.handleWebHistoryGet)
+	mux.HandleFunc("POST /api/webhistory/visit", s.handleWebHistoryVisit)
+	mux.HandleFunc("POST /api/webhistory/delete", s.handleWebHistoryDelete)
+	mux.HandleFunc("POST /api/open-external", s.handleOpenExternal)
+	mux.HandleFunc("GET /api/webtab/capabilities", s.handleWebTabCapabilities)
+	mux.HandleFunc("POST /api/webtab/open", s.handleWebTabOpen)
+	mux.HandleFunc("POST /api/webtab/bounds", s.handleWebTabBounds)
+	mux.HandleFunc("POST /api/webtab/action", s.handleWebTabAction)
+	mux.HandleFunc("POST /api/webtab/suspend", s.handleWebTabSuspend)
 	mux.HandleFunc("POST /api/quit", s.handleQuit)
 	if dist != nil {
 		mux.Handle("/", http.FileServerFS(dist))
@@ -165,6 +290,24 @@ func (s *server) setCur(doc *office.Doc) {
 	s.mu.Unlock()
 }
 
+func (s *server) checkPath(w http.ResponseWriter, path string, write bool) bool {
+	if s.validatePath != nil {
+		if err := s.validatePath(path, write); err != nil {
+			writeErr(w, http.StatusForbidden, err)
+			return false
+		}
+	}
+	return true
+}
+
+func (s *server) rejectEmbed(w http.ResponseWriter) bool {
+	if s.embedMode {
+		writeErrMsg(w, http.StatusForbidden, "disabled in embedded mode")
+		return true
+	}
+	return false
+}
+
 // openPath loads path via office.Load and makes it the current doc.
 func (s *server) openPath(w http.ResponseWriter, path string) {
 	if path == "" {
@@ -173,6 +316,9 @@ func (s *server) openPath(w http.ResponseWriter, path string) {
 	}
 	if !filepath.IsAbs(path) {
 		writeErrMsg(w, http.StatusBadRequest, "path must be absolute")
+		return
+	}
+	if !s.checkPath(w, path, false) {
 		return
 	}
 	info, err := os.Stat(path)
@@ -184,7 +330,12 @@ func (s *server) openPath(w http.ResponseWriter, path string) {
 		writeErrMsg(w, http.StatusBadRequest, "path is a directory")
 		return
 	}
-	doc, err := office.Load(path)
+	var doc *office.Doc
+	if s.embedMode {
+		doc, err = office.LoadEmbed(path)
+	} else {
+		doc, err = office.Load(path)
+	}
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
@@ -201,36 +352,45 @@ func (s *server) handlePrefsGet(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.prefs.Get())
 }
 
-// POST /api/prefs {theme?, zoom?, toolbarPos?, mdBg?, mdWidth?, uiStyle?, uiFont?, monoFont?, bgOpacity?, bgImageOpacity?} → Prefs
+// POST /api/prefs {theme?, zoom?, toolbarPos?, mdBg?, mdWidth?, uiStyle?, uiFont?, monoFont?, bgOpacity?, bgImageOpacity?, sidebarSide?, sidebarWidth?, webHistoryRetentionDays?} → Prefs
 func (s *server) handlePrefsUpdate(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Theme          *string  `json:"theme"`
-		Zoom           *int     `json:"zoom"`
-		ToolbarPos     *string  `json:"toolbarPos"`
-		MdBg           *string  `json:"mdBg"`
-		MdWidth        *int     `json:"mdWidth"`
-		UiStyle        *string  `json:"uiStyle"`
-		UiFont         *string  `json:"uiFont"`
-		MonoFont       *string  `json:"monoFont"`
-		BgOpacity      *float64 `json:"bgOpacity"`
-		BgImageOpacity *float64 `json:"bgImageOpacity"`
+		Theme                   *string  `json:"theme"`
+		Zoom                    *int     `json:"zoom"`
+		ToolbarPos              *string  `json:"toolbarPos"`
+		MdBg                    *string  `json:"mdBg"`
+		MdWidth                 *int     `json:"mdWidth"`
+		UiStyle                 *string  `json:"uiStyle"`
+		UiFont                  *string  `json:"uiFont"`
+		MonoFont                *string  `json:"monoFont"`
+		BgOpacity               *float64 `json:"bgOpacity"`
+		BgImageOpacity          *float64 `json:"bgImageOpacity"`
+		SidebarSide             *string  `json:"sidebarSide"`
+		SidebarWidth            *int     `json:"sidebarWidth"`
+		WebHistoryRetentionDays *int     `json:"webHistoryRetentionDays"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
 	updated := s.prefs.UpdatePatch(PrefsPatch{
-		Theme:          body.Theme,
-		Zoom:           body.Zoom,
-		ToolbarPos:     body.ToolbarPos,
-		MdBg:           body.MdBg,
-		MdWidth:        body.MdWidth,
-		UiStyle:        body.UiStyle,
-		UiFont:         body.UiFont,
-		MonoFont:       body.MonoFont,
-		BgOpacity:      body.BgOpacity,
-		BgImageOpacity: body.BgImageOpacity,
+		Theme:                   body.Theme,
+		Zoom:                    body.Zoom,
+		ToolbarPos:              body.ToolbarPos,
+		MdBg:                    body.MdBg,
+		MdWidth:                 body.MdWidth,
+		UiStyle:                 body.UiStyle,
+		UiFont:                  body.UiFont,
+		MonoFont:                body.MonoFont,
+		BgOpacity:               body.BgOpacity,
+		BgImageOpacity:          body.BgImageOpacity,
+		SidebarSide:             body.SidebarSide,
+		SidebarWidth:            body.SidebarWidth,
+		WebHistoryRetentionDays: body.WebHistoryRetentionDays,
 	})
+	if body.WebHistoryRetentionDays != nil && s.webhistory != nil {
+		s.webhistory.SetRetentionDays(updated.WebHistoryRetentionDays)
+	}
 	if body.BgOpacity != nil && !s.headless && s.hooks.SetWindowOpacity != nil {
 		op := effectiveBgOpacity(updated.BgOpacity)
 		if s.hooks.Dispatch != nil {
@@ -286,6 +446,17 @@ func (s *server) handleRename(w http.ResponseWriter, r *http.Request) {
 		writeErrMsg(w, http.StatusBadRequest, "文件名无效")
 		return
 	}
+	if !filepath.IsAbs(oldPath) {
+		writeErrMsg(w, http.StatusBadRequest, "path must be absolute")
+		return
+	}
+	if !s.checkPath(w, oldPath, true) {
+		return
+	}
+	newPath := filepath.Join(filepath.Dir(oldPath), newName)
+	if !s.checkPath(w, newPath, true) {
+		return
+	}
 	info, err := os.Stat(oldPath)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -299,7 +470,6 @@ func (s *server) handleRename(w http.ResponseWriter, r *http.Request) {
 		writeErrMsg(w, http.StatusBadRequest, "不能重命名目录")
 		return
 	}
-	newPath := filepath.Join(filepath.Dir(oldPath), newName)
 	if newPath == oldPath {
 		writeJSON(w, http.StatusOK, map[string]string{
 			"path": oldPath,
@@ -335,10 +505,11 @@ func (s *server) handleRename(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// POST /api/reveal {"path"} → {}
+// POST /api/reveal {"path", "allowDir"?} → {}
 func (s *server) handleReveal(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Path string `json:"path"`
+		Path     string `json:"path"`
+		AllowDir bool   `json:"allowDir"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
@@ -353,6 +524,9 @@ func (s *server) handleReveal(w http.ResponseWriter, r *http.Request) {
 		writeErrMsg(w, http.StatusBadRequest, "path must be absolute")
 		return
 	}
+	if !s.checkPath(w, path, false) {
+		return
+	}
 	info, err := os.Stat(path)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -362,7 +536,7 @@ func (s *server) handleReveal(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	if info.IsDir() {
+	if info.IsDir() && !body.AllowDir {
 		writeErrMsg(w, http.StatusBadRequest, "path is a directory")
 		return
 	}
@@ -409,7 +583,7 @@ func (s *server) handleState(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, doc)
 }
 
-// GET /api/pending-opens → {"paths":[...]}
+// GET /api/pending-opens → {"paths":[...], "urls":[...]}
 func (s *server) handlePendingOpens(w http.ResponseWriter, r *http.Request) {
 	var paths []string
 	if s.hooks.DrainPendingOpens != nil {
@@ -418,7 +592,14 @@ func (s *server) handlePendingOpens(w http.ResponseWriter, r *http.Request) {
 	if paths == nil {
 		paths = []string{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"paths": paths})
+	var urls []PendingWebOpen
+	if s.hooks.DrainPendingWebOpens != nil {
+		urls = s.hooks.DrainPendingWebOpens()
+	}
+	if urls == nil {
+		urls = []PendingWebOpen{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"paths": paths, "urls": urls})
 }
 
 // POST /api/dialog-open {pickOnly?} → Doc | {"path"} | {"cancelled":true}
@@ -426,6 +607,9 @@ func (s *server) handlePendingOpens(w http.ResponseWriter, r *http.Request) {
 // /api/spawn). Headless dev mode: {"path":...} in the body stands in for
 // the dialog result — pickOnly echoes it back, otherwise it is loaded.
 func (s *server) handleDialogOpen(w http.ResponseWriter, r *http.Request) {
+	if s.rejectEmbed(w) {
+		return
+	}
 	var body struct {
 		Path     string `json:"path"`
 		PickOnly bool   `json:"pickOnly"`
@@ -463,6 +647,9 @@ func (s *server) handleDialogOpen(w http.ResponseWriter, r *http.Request) {
 // instance/window (multi-window = multi-process). Headless mode can't
 // spawn; returns {"url":"/"} so the frontend can window.open instead.
 func (s *server) handleSpawn(w http.ResponseWriter, r *http.Request) {
+	if s.rejectEmbed(w) {
+		return
+	}
 	var body struct {
 		Path   string `json:"path"`
 		Import bool   `json:"import"`
@@ -509,6 +696,9 @@ func spawnArgv(path string, isImport, blank bool, kind string) []string {
 // temp file so another instance can open them via --import (Path "" ⇒
 // save-as required).
 func (s *server) handleImportTemp(w http.ResponseWriter, r *http.Request) {
+	if s.rejectEmbed(w) {
+		return
+	}
 	name := r.URL.Query().Get("name")
 	if name == "" {
 		writeErrMsg(w, http.StatusBadRequest, "missing name query param")
@@ -573,7 +763,12 @@ func (s *server) handleOpenBytes(w http.ResponseWriter, r *http.Request) {
 		writeBodyReadErr(w, err, "file exceeds 100MB limit")
 		return
 	}
-	doc, err := office.LoadBytes(name, data)
+	var doc *office.Doc
+	if s.embedMode {
+		doc, err = office.LoadBytesEmbed(name, data)
+	} else {
+		doc, err = office.LoadBytes(name, data)
+	}
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
@@ -584,6 +779,9 @@ func (s *server) handleOpenBytes(w http.ResponseWriter, r *http.Request) {
 
 // POST /api/dialog-save-as?name=x.xlsx → {"path"} | {"cancelled":true}
 func (s *server) handleDialogSaveAs(w http.ResponseWriter, r *http.Request) {
+	if s.rejectEmbed(w) {
+		return
+	}
 	if s.headless || s.hooks.SaveDialog == nil {
 		writeErrMsg(w, http.StatusBadRequest, "no window")
 		return
@@ -633,6 +831,13 @@ func (s *server) handleSave(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"needPath": true})
 		return
 	}
+	if !filepath.IsAbs(path) {
+		writeErrMsg(w, http.StatusBadRequest, "path must be absolute")
+		return
+	}
+	if !s.checkPath(w, path, true) {
+		return
+	}
 	var rewrites map[string]string
 	if doc.Kind == office.KindMD {
 		rewritten, rw, err := migrateStagedMdImages(doc.Markdown, path)
@@ -667,6 +872,9 @@ func (s *server) handleSaveTo(w http.ResponseWriter, r *http.Request) {
 	}
 	if !filepath.IsAbs(body.Path) {
 		writeErrMsg(w, http.StatusBadRequest, "path must be absolute")
+		return
+	}
+	if !s.checkPath(w, body.Path, true) {
 		return
 	}
 	var rewrites map[string]string
@@ -745,6 +953,9 @@ func (s *server) handleClipboardSet(w http.ResponseWriter, r *http.Request) {
 
 // POST /api/quit → {} then terminates the app (GUI mode only).
 func (s *server) handleQuit(w http.ResponseWriter, r *http.Request) {
+	if s.rejectEmbed(w) {
+		return
+	}
 	if s.headless || s.hooks.Quit == nil {
 		writeErrMsg(w, http.StatusBadRequest, "no window")
 		return

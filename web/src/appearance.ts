@@ -1,5 +1,5 @@
 import * as api from "./api";
-import type { Prefs } from "./api";
+import type { Prefs, WebHistoryRetentionDays } from "./api";
 import { ICONS, openPopover, toast } from "./ui";
 
 export interface AppearancePopoverOpts {
@@ -11,6 +11,7 @@ export interface AppearancePopoverOpts {
       mdWidth?: number;
       bgOpacity?: number;
       bgImageOpacity?: number;
+      webHistoryRetentionDays?: WebHistoryRetentionDays;
     },
     persist: boolean
   ) => void;
@@ -574,7 +575,64 @@ export function openAppearancePopover(
   imgOpRow.append(imgOpHead, imgOpRange);
   bgImgSection.append(bgImgTitle, bgPreview, bgActions, imgOpRow);
 
-  pop.append(headEl, fontSection, mdWidthSection, bgOpacitySection, bgImgSection);
+  /* ---- Web browsing history retention section ---- */
+  const webHistorySection = document.createElement("div");
+  webHistorySection.className = "appear-section";
+
+  const whSectionTitle = document.createElement("div");
+  whSectionTitle.className = "appear-section-title";
+  whSectionTitle.textContent = "网页浏览历史";
+
+  const whRowHead = document.createElement("div");
+  whRowHead.className = "appear-row-head";
+
+  const whLabel = document.createElement("span");
+  whLabel.className = "appear-label";
+  whLabel.textContent = "历史保留时长";
+
+  const whSegGroup = document.createElement("div");
+  whSegGroup.className = "appear-seg-group";
+  whSegGroup.setAttribute("role", "group");
+  whSegGroup.setAttribute("aria-label", "历史保留时长");
+
+  const retentionBtns = new Map<WebHistoryRetentionDays, HTMLButtonElement>();
+  const syncRetentionBtns = (days: WebHistoryRetentionDays): void => {
+    for (const [d, btn] of retentionBtns) {
+      const active = d === days;
+      btn.classList.toggle("is-active", active);
+      btn.setAttribute("aria-pressed", active ? "true" : "false");
+    }
+  };
+
+  for (const days of [3, 7] as const) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "appear-seg-btn";
+    btn.textContent = `${days} 天`;
+    btn.onclick = () => {
+      syncRetentionBtns(days);
+      opts.onUpdatePrefs({ webHistoryRetentionDays: days }, true);
+    };
+    retentionBtns.set(days, btn);
+    whSegGroup.appendChild(btn);
+  }
+
+  whRowHead.append(whLabel, whSegGroup);
+
+  const whHint = document.createElement("div");
+  whHint.className = "appear-hint";
+  whHint.textContent = "从网页点开的其他链接按天记入全量历史，设置自动持久化保存";
+
+  webHistorySection.append(whSectionTitle, whRowHead, whHint);
+
+  pop.append(
+    headEl,
+    fontSection,
+    mdWidthSection,
+    bgOpacitySection,
+    bgImgSection,
+    webHistorySection
+  );
 
   /* ---- Refresh & Actions ---- */
   function refreshControls(): void {
@@ -623,6 +681,8 @@ export function openAppearancePopover(
     imgOpVal.textContent = `${imgPct}%`;
     imgOpRange.disabled = !hasImg;
     imgOpRow.classList.toggle("is-dim", !hasImg);
+
+    syncRetentionBtns(prefs.webHistoryRetentionDays === 3 ? 3 : 7);
   }
 
   pickBgBtn.onclick = async () => {

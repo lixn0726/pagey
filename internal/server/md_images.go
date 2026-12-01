@@ -257,6 +257,12 @@ func (s *server) handleMdImageGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !isStagedMdImagePath(targetPath) {
+		if !s.checkPath(w, targetPath, false) {
+			return
+		}
+	}
+
 	info, err := os.Stat(targetPath)
 	if err != nil || info.IsDir() {
 		writeErrMsg(w, http.StatusNotFound, "image not found")
@@ -275,10 +281,28 @@ func (s *server) handleMdImageGet(w http.ResponseWriter, r *http.Request) {
 	http.ServeContent(w, r, info.Name(), info.ModTime(), f)
 }
 
+func isStagedMdImagePath(targetPath string) bool {
+	for _, prefix := range mdImageStagePrefixes() {
+		if strings.HasPrefix(targetPath, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 // POST /api/md-image?doc=...&name=... (body = raw image bytes) → {"src","alt"}
 func (s *server) handleMdImageUpload(w http.ResponseWriter, r *http.Request) {
 	docPath := strings.TrimSpace(r.URL.Query().Get("doc"))
 	name := r.URL.Query().Get("name")
+	if docPath != "" {
+		if !filepath.IsAbs(docPath) {
+			writeErrMsg(w, http.StatusBadRequest, "doc path must be absolute")
+			return
+		}
+		if !s.checkPath(w, docPath, true) {
+			return
+		}
+	}
 
 	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxImageUploadBytes+1))
 	if err != nil {
@@ -318,6 +342,15 @@ func (s *server) handleMdPaste(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
+	}
+	if docPath != "" {
+		if !filepath.IsAbs(docPath) {
+			writeErrMsg(w, http.StatusBadRequest, "doc path must be absolute")
+			return
+		}
+		if !s.checkPath(w, docPath, true) {
+			return
+		}
 	}
 
 	if s.hooks.ReadClipboardImagePaths != nil {
@@ -377,6 +410,9 @@ func (s *server) handleMdPaste(w http.ResponseWriter, r *http.Request) {
 
 // POST /api/md-image-pick {"doc"} → {"images":[{"src","alt"}]} | {"cancelled":true}
 func (s *server) handleMdImagePick(w http.ResponseWriter, r *http.Request) {
+	if s.rejectEmbed(w) {
+		return
+	}
 	docPath, err := decodeOptionalDocJSON(r)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)

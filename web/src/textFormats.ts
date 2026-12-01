@@ -1,8 +1,8 @@
 import { loadAll, YAMLException } from "js-yaml";
-import type { TextLang } from "./api";
+import type { CodeTextLang, CoreTextLang, TextLang } from "./api";
 import type { OutlineItem } from "./docx";
 
-export type { TextLang };
+export type { CodeTextLang, CoreTextLang, TextLang };
 
 export interface TextFormatMeta {
   lang: TextLang;
@@ -92,15 +92,107 @@ export const TEXT_FORMATS: Record<TextLang, TextFormatMeta> = {
     canMinify: false,
     canLint: false,
   },
+  java: {
+    lang: "java",
+    label: "Java",
+    tip: "Java 源码文件",
+    defaultExt: ".java",
+    exts: [".java"],
+    indentSize: 4,
+    canFormat: false,
+    canMinify: false,
+    canLint: false,
+  },
+  go: {
+    lang: "go",
+    label: "Go",
+    tip: "Go 源码文件",
+    defaultExt: ".go",
+    exts: [".go"],
+    indentSize: 4,
+    canFormat: false,
+    canMinify: false,
+    canLint: false,
+  },
+  rust: {
+    lang: "rust",
+    label: "Rust",
+    tip: "Rust 源码文件",
+    defaultExt: ".rs",
+    exts: [".rs"],
+    indentSize: 4,
+    canFormat: false,
+    canMinify: false,
+    canLint: false,
+  },
+  typescript: {
+    lang: "typescript",
+    label: "TypeScript",
+    tip: "TypeScript 源码文件",
+    defaultExt: ".ts",
+    exts: [".ts", ".mts", ".cts"],
+    indentSize: 2,
+    canFormat: false,
+    canMinify: false,
+    canLint: false,
+  },
+  tsx: {
+    lang: "tsx",
+    label: "TSX",
+    tip: "TypeScript JSX 源码文件",
+    defaultExt: ".tsx",
+    exts: [".tsx"],
+    indentSize: 2,
+    canFormat: false,
+    canMinify: false,
+    canLint: false,
+  },
+  javascript: {
+    lang: "javascript",
+    label: "JavaScript",
+    tip: "JavaScript 源码文件",
+    defaultExt: ".js",
+    exts: [".js", ".mjs", ".cjs"],
+    indentSize: 2,
+    canFormat: false,
+    canMinify: false,
+    canLint: false,
+  },
+  jsx: {
+    lang: "jsx",
+    label: "JSX",
+    tip: "JavaScript JSX 源码文件",
+    defaultExt: ".jsx",
+    exts: [".jsx"],
+    indentSize: 2,
+    canFormat: false,
+    canMinify: false,
+    canLint: false,
+  },
 };
 
-export const TEXT_LANG_ORDER: readonly TextLang[] = [
+export const CORE_TEXT_LANG_ORDER: readonly CoreTextLang[] = [
   "yaml",
   "json",
   "jsonl",
   "xml",
   "sql",
   "txt",
+];
+
+export const CODE_LANG_ORDER: readonly CodeTextLang[] = [
+  "java",
+  "go",
+  "rust",
+  "typescript",
+  "tsx",
+  "javascript",
+  "jsx",
+];
+
+export const TEXT_LANG_ORDER: readonly TextLang[] = [
+  ...CORE_TEXT_LANG_ORDER,
+  ...CODE_LANG_ORDER,
 ];
 
 const MAX_OUTLINE_ITEMS = 500;
@@ -135,6 +227,10 @@ export function inferTextLang(name: string, explicitLang?: string): TextLang {
     const norm = explicitLang.trim().toLowerCase();
     if (norm === "yml") return "yaml";
     if (norm === "ndjson") return "jsonl";
+    if (norm === "ts" || norm === "mts" || norm === "cts") return "typescript";
+    if (norm === "js" || norm === "mjs" || norm === "cjs") return "javascript";
+    if (norm === "rs") return "rust";
+    if (norm === "golang") return "go";
     if (norm in TEXT_FORMATS) return norm as TextLang;
   }
   const byExt = EXT_TO_LANG.get(extOfName(name));
@@ -1131,6 +1227,7 @@ export function extractTextOutline(
     case "sql":
       return extractSqlOutline(text);
     case "txt":
+    default:
       return [];
   }
 }
@@ -1798,5 +1895,10 @@ export function formatText(
       };
     case "txt":
       return { ok: false, error: "纯文本不支持格式化" };
+    default:
+      return {
+        ok: false,
+        error: `${TEXT_FORMATS[lang].label} 暂不支持自动格式化`,
+      };
   }
 }

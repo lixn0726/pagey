@@ -166,7 +166,7 @@ All under same origin as the embedded UI. JSON in/out. Errors: `{"error":"msg"}`
 | POST | `/api/clipboard` | `{text}` via `pbcopy` |
 | POST | `/api/quit` | → terminate app |
 
-Server keeps `state{kind, path}` for the open doc and persists prefs/recents in `UserConfigDir()/goffice/prefs.json`. Server constructor takes `dispatch func(func())` so dialogs run on the GUI thread (pass `w.Dispatch`; for `--serve` headless mode pass direct-run func and make dialogs return `{error:"no window"}` — but in serve mode dialog-open can instead accept `{path}` already provided by frontend).
+Server keeps `state{kind, path}` for the open doc and persists prefs/recents in `UserConfigDir()/pagey/prefs.json`. Server constructor takes `dispatch func(func())` so dialogs run on the GUI thread (pass `w.Dispatch`; for `--serve` headless mode pass direct-run func and make dialogs return `{error:"no window"}` — but in serve mode dialog-open can instead accept `{path}` already provided by frontend).
 
 `main.go`: flags `--serve :PORT` (dev: server only, print URL); `--new` → start with a blank xlsx doc (`office.BlankXLSX()`); `--new-docx` → start with a blank docx doc (`office.BlankDOCX()`); `--new-md` → start with a blank markdown doc (`office.BlankMD()`); `--import PATH` → load PATH but set `Doc.Path=""` (temp-imported file, save-as required); else first non-flag arg = path to open. Normal mode: server on `127.0.0.1:0`, webview (title "GOffice", ~1280x840), `Navigate`, `Run()`. `server.New` takes the already-built `*office.Doc` (or nil). Embed `web/dist` with `embed.FS`.
 

@@ -17,7 +17,7 @@ interface SafeBounds {
   headerBottom: number;
   statusTop: number;
   leftEdge: number;
-  viewportWidth: number;
+  rightEdge: number;
 }
 
 interface DragState {
@@ -59,16 +59,30 @@ function safeBounds(): SafeBounds {
     statusRect && statusRect.height > 0 ? statusRect.top : window.innerHeight - 28;
 
   let leftEdge = 0;
+  let rightEdge = window.innerWidth;
+
+  if (document.body.dataset.folderSidebar === "1") {
+    const fsRect = document.getElementById("folder-sidebar")?.getBoundingClientRect();
+    if (document.body.dataset.sidebarSide === "right") {
+      rightEdge = Math.min(
+        rightEdge,
+        fsRect && fsRect.width > 0 ? fsRect.left : window.innerWidth - 248
+      );
+    } else {
+      leftEdge = Math.max(leftEdge, fsRect && fsRect.width > 0 ? fsRect.right : 248);
+    }
+  }
+
   if (document.body.dataset.outline === "1") {
     const outlineRect = document.getElementById("outline-panel")?.getBoundingClientRect();
-    leftEdge = outlineRect && outlineRect.width > 0 ? outlineRect.right : 236;
+    leftEdge = Math.max(leftEdge, outlineRect && outlineRect.width > 0 ? outlineRect.right : 236);
   }
 
   return {
     headerBottom,
     statusTop,
     leftEdge,
-    viewportWidth: window.innerWidth,
+    rightEdge,
   };
 }
 
@@ -87,7 +101,7 @@ function detectSnapEdge(
   if (rect.left <= bounds.leftEdge + SNAP_THRESHOLD || clientX <= bounds.leftEdge + 36) {
     return "left";
   }
-  if (rect.right >= bounds.viewportWidth - SNAP_THRESHOLD || clientX >= bounds.viewportWidth - 36) {
+  if (rect.right >= bounds.rightEdge - SNAP_THRESHOLD || clientX >= bounds.rightEdge - 36) {
     return "right";
   }
   return null;
@@ -106,7 +120,7 @@ function updateSnapPreview(
 
   const hBand = 44;
   const vBand = 42;
-  const availW = Math.max(80, bounds.viewportWidth - bounds.leftEdge - 24);
+  const availW = Math.max(80, bounds.rightEdge - bounds.leftEdge - 24);
   const availH = Math.max(80, bounds.statusTop - bounds.headerBottom - 16);
 
   let left: number;
@@ -130,7 +144,7 @@ function updateSnapPreview(
     width = vBand;
     height = availH;
   } else {
-    left = Math.max(8, bounds.viewportWidth - 8 - vBand);
+    left = Math.max(8, bounds.rightEdge - 8 - vBand);
     top = bounds.headerBottom + 8;
     width = vBand;
     height = availH;
@@ -155,6 +169,13 @@ const TEXT_LANG_LABELS = new Map<string, string>([
   ["xml", "XML"],
   ["sql", "SQL"],
   ["txt", "TXT"],
+  ["java", "JAV"],
+  ["go", "GO"],
+  ["rust", "RS"],
+  ["typescript", "TS"],
+  ["tsx", "TSX"],
+  ["javascript", "JS"],
+  ["jsx", "JSX"],
 ]);
 
 const MD_BLOCK_LABELS = new Map<string, string>([
@@ -279,8 +300,8 @@ export function createToolbarDock(opts: {
     const barW = rect.width || barEl.offsetWidth;
     const barH = rect.height || barEl.offsetHeight;
 
-    const minX = 8;
-    const maxX = Math.max(minX, bounds.viewportWidth - barW - 8);
+    const minX = Math.max(8, bounds.leftEdge + 8);
+    const maxX = Math.max(minX, bounds.rightEdge - barW - 8);
     const minY = bounds.headerBottom + 6;
     const maxY = Math.max(minY, bounds.statusTop - barH - 6);
 

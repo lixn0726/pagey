@@ -60,6 +60,7 @@ cleanup() {
 trap cleanup EXIT
 
 mkdir -p Pagey.app/Contents/MacOS Pagey.app/Contents/Resources
+rm -f Pagey.app/Contents/MacOS/pagey
 if [ "$UNIVERSAL" -eq 1 ]; then
   TMP_BUILD="$(mktemp -d)"
   GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags "-s -w" -o "$TMP_BUILD/pagey-arm64" .
@@ -70,8 +71,7 @@ else
 fi
 
 # --- Info.plist ---------------------------------------------------------
-# Keep CFBundleIdentifier as dev.goffice.app to preserve existing macOS Finder
-# default-app associations and LaunchServices permissions seamlessly.
+# Unified Pagey bundle identifiers (dev.pagey.*).
 cat > Pagey.app/Contents/Info.plist <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -82,11 +82,11 @@ cat > Pagey.app/Contents/Info.plist <<'EOF'
 	<key>CFBundleDisplayName</key>
 	<string>Pagey</string>
 	<key>CFBundleIdentifier</key>
-	<string>dev.goffice.app</string>
+	<string>dev.pagey.app</string>
 	<key>CFBundleVersion</key>
-	<string>1</string>
+	<string>2</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1</string>
+	<string>0.2.0</string>
 	<key>CFBundleExecutable</key>
 	<string>pagey</string>
 	<key>CFBundleIconFile</key>
@@ -99,6 +99,19 @@ cat > Pagey.app/Contents/Info.plist <<'EOF'
 	<string>13.0</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>CFBundleURLName</key>
+			<string>dev.pagey.app.url</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>pagey</string>
+			</array>
+		</dict>
+	</array>
 	<key>CFBundleDocumentTypes</key>
 	<array>
 		<dict>
@@ -196,7 +209,7 @@ cat > Pagey.app/Contents/Info.plist <<'EOF'
 			<string>Alternate</string>
 			<key>LSItemContentTypes</key>
 			<array>
-				<string>dev.goffice.jsonl</string>
+				<string>dev.pagey.jsonl</string>
 			</array>
 			<key>CFBundleTypeExtensions</key>
 			<array>
@@ -229,7 +242,7 @@ cat > Pagey.app/Contents/Info.plist <<'EOF'
 			<string>Alternate</string>
 			<key>LSItemContentTypes</key>
 			<array>
-				<string>dev.goffice.sql</string>
+				<string>dev.pagey.sql</string>
 			</array>
 			<key>CFBundleTypeExtensions</key>
 			<array>
@@ -250,6 +263,18 @@ cat > Pagey.app/Contents/Info.plist <<'EOF'
 			<key>CFBundleTypeExtensions</key>
 			<array>
 				<string>txt</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Folder</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>public.folder</string>
 			</array>
 		</dict>
 	</array>
@@ -297,7 +322,7 @@ cat > Pagey.app/Contents/Info.plist <<'EOF'
 		</dict>
 		<dict>
 			<key>UTTypeIdentifier</key>
-			<string>dev.goffice.sql</string>
+			<string>dev.pagey.sql</string>
 			<key>UTTypeDescription</key>
 			<string>SQL Document</string>
 			<key>UTTypeConformsTo</key>
@@ -316,7 +341,7 @@ cat > Pagey.app/Contents/Info.plist <<'EOF'
 		</dict>
 		<dict>
 			<key>UTTypeIdentifier</key>
-			<string>dev.goffice.jsonl</string>
+			<string>dev.pagey.jsonl</string>
 			<key>UTTypeDescription</key>
 			<string>JSON Lines Document</string>
 			<key>UTTypeConformsTo</key>
@@ -351,7 +376,7 @@ DOCKTILE_ARCH_FLAGS=()
 if [ "$UNIVERSAL" -eq 1 ]; then
   DOCKTILE_ARCH_FLAGS=(-arch arm64 -arch x86_64)
 fi
-clang -bundle -fobjc-arc "${DOCKTILE_ARCH_FLAGS[@]}" -mmacosx-version-min="${MIN_MACOS}" -framework Cocoa \
+clang -bundle -fobjc-arc ${DOCKTILE_ARCH_FLAGS[@]+"${DOCKTILE_ARCH_FLAGS[@]}"} -mmacosx-version-min="${MIN_MACOS}" -framework Cocoa \
   macos/docktile/docktile.m -o "$PLUGIN_DIR/Contents/MacOS/DockTilePlugin"
 cat > "$PLUGIN_DIR/Contents/Info.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -365,7 +390,7 @@ cat > "$PLUGIN_DIR/Contents/Info.plist" <<'EOF'
 	<key>CFBundleExecutable</key>
 	<string>DockTilePlugin</string>
 	<key>CFBundleIdentifier</key>
-	<string>dev.goffice.app.docktile</string>
+	<string>dev.pagey.app.docktile</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
@@ -373,9 +398,9 @@ cat > "$PLUGIN_DIR/Contents/Info.plist" <<'EOF'
 	<key>CFBundlePackageType</key>
 	<string>BNDL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1</string>
+	<string>0.2.0</string>
 	<key>CFBundleVersion</key>
-	<string>1</string>
+	<string>2</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>13.0</string>
 	<key>NSPrincipalClass</key>

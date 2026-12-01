@@ -1,4 +1,12 @@
-import type { CellStyle, Doc, Merge, Prefs } from "./api";
+import type {
+  CellStyle,
+  Doc,
+  FolderListing,
+  Merge,
+  Prefs,
+  WebDocsLibrary,
+  WebProvider,
+} from "./api";
 import type { NewDocFormat } from "./docFormats";
 
 export interface NestedBreadcrumbFrame {
@@ -21,6 +29,19 @@ export interface NestedLinkState {
   writeBackStyle: "minify" | "pretty";
 }
 
+export interface WebTabState {
+  url: string;
+  canonicalUrl: string;
+  title: string;
+  provider: WebProvider;
+  loading: boolean;
+  committed?: boolean;
+  progress: number;
+  canGoBack: boolean;
+  canGoForward: boolean;
+  docId?: string;
+}
+
 export interface DocTab {
   id: string;
   doc: Doc | null;
@@ -36,6 +57,7 @@ export interface DocTab {
   scrollTop: number;
   scrollLeft: number;
   nestedLink?: NestedLinkState;
+  web?: WebTabState;
 }
 
 let nextTabSeq = 0;
@@ -45,7 +67,11 @@ export const store = {
   panes: [null, null] as [string | null, string | null],
   activePane: 0 as 0 | 1,
   splitRatio: 0.5,
-  prefs: { theme: "system", zoom: 100, recent: [] } as Prefs,
+  folder: null as FolderListing | null,
+  folderSidebarOpen: false,
+  sidebarMode: "folder" as "folder" | "web",
+  webDocs: { groups: [], items: [] } as WebDocsLibrary,
+  prefs: { theme: "system", zoom: 100, recent: [], recentFolders: [] } as Prefs,
 
   get activeTabId(): string | null {
     return this.panes[this.activePane] ?? null;
@@ -211,6 +237,56 @@ export function replaceTabDoc(id: string, doc: Doc): DocTab | null {
   tab.outlineOpen = false;
   tab.scrollTop = 0;
   tab.scrollLeft = 0;
+  tab.web = undefined;
+  return tab;
+}
+
+function makeWebDoc(state: WebTabState): Doc {
+  return {
+    kind: "web",
+    name: state.title || state.url,
+    path: state.canonicalUrl || state.url,
+  };
+}
+
+export function createWebTab(state: WebTabState): DocTab {
+  const tab: DocTab = {
+    id: `tab-${++nextTabSeq}`,
+    doc: makeWebDoc(state),
+    sheetData: [],
+    sheetStyle: [],
+    sheetMerges: [],
+    sheetWidths: [],
+    sheetFreeze: [],
+    sheetPage: [],
+    sheetIdx: 0,
+    dirty: false,
+    outlineOpen: false,
+    scrollTop: 0,
+    scrollLeft: 0,
+    web: { ...state },
+  };
+  store.tabs.push(tab);
+  return tab;
+}
+
+export function replaceTabWithWeb(id: string, state: WebTabState): DocTab | null {
+  const tab = findTabById(id);
+  if (!tab) return null;
+  tab.doc = makeWebDoc(state);
+  tab.sheetData = [];
+  tab.sheetStyle = [];
+  tab.sheetMerges = [];
+  tab.sheetWidths = [];
+  tab.sheetFreeze = [];
+  tab.sheetPage = [];
+  tab.sheetIdx = 0;
+  tab.dirty = false;
+  tab.outlineOpen = false;
+  tab.scrollTop = 0;
+  tab.scrollLeft = 0;
+  tab.nestedLink = undefined;
+  tab.web = { ...state };
   return tab;
 }
 
@@ -324,7 +400,12 @@ export function closeSplitPane(paneIdx: 0 | 1): boolean {
 
 export function findTabByPath(path: string): DocTab | undefined {
   if (!path) return undefined;
-  return store.tabs.find((t) => t.doc?.path === path);
+  return store.tabs.find((t) => t.doc?.kind !== "web" && t.doc?.path === path);
+}
+
+export function findTabByWebUrl(canonicalUrl: string): DocTab | undefined {
+  if (!canonicalUrl) return undefined;
+  return store.tabs.find((t) => t.doc?.kind === "web" && t.web?.canonicalUrl === canonicalUrl);
 }
 
 export function findTabById(id: string): DocTab | undefined {

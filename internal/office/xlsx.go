@@ -95,6 +95,30 @@ func deleteImported(name string) {
 
 func extOf(name string) string { return strings.ToLower(filepath.Ext(name)) }
 
+// KindForExt resolves a file name or extension (e.g. "report.xlsx" or ".xlsx")
+// to its document Kind.
+func KindForExt(nameOrExt string) (string, bool) {
+	ext := strings.ToLower(filepath.Ext(nameOrExt))
+	if ext == "" && strings.HasPrefix(nameOrExt, ".") {
+		ext = strings.ToLower(nameOrExt)
+	}
+	switch ext {
+	case ".xlsx":
+		return KindXLSX, true
+	case ".csv":
+		return KindCSV, true
+	case ".docx":
+		return KindDOCX, true
+	case ".md", ".markdown":
+		return KindMD, true
+	default:
+		if _, ok := TextLangForExt(ext); ok {
+			return KindText, true
+		}
+		return "", false
+	}
+}
+
 func extErr(name string) error {
 	switch extOf(name) {
 	case ".xls", ".doc":
@@ -106,6 +130,15 @@ func extErr(name string) error {
 
 // Load reads a file by path. kind is inferred from extension (.xlsx .docx .csv .md .markdown .yaml .yml .json .xml .sql .txt). Errors for .xls/.doc/other.
 func Load(path string) (*Doc, error) {
+	return loadFile(path, false)
+}
+
+// LoadEmbed reads a file by path for embedded mode, allowing code languages and UTF-8 text fallback.
+func LoadEmbed(path string) (*Doc, error) {
+	return loadFile(path, true)
+}
+
+func loadFile(path string, allowAnyText bool) (*Doc, error) {
 	name := filepath.Base(path)
 	ext := extOf(path)
 	switch ext {
@@ -126,9 +159,14 @@ func Load(path string) (*Doc, error) {
 		return loadDOCXFile(path, name)
 	case ".md", ".markdown":
 		return loadMD(path, name)
+	case ".xls", ".doc":
+		return nil, extErr(path)
 	default:
 		if _, ok := TextLangForExt(ext); ok {
 			return loadText(path, name)
+		}
+		if allowAnyText {
+			return loadEmbedText(path, name)
 		}
 		return nil, extErr(path)
 	}
@@ -136,6 +174,15 @@ func Load(path string) (*Doc, error) {
 
 // LoadBytes reads uploaded/dropped bytes; name carries the extension.
 func LoadBytes(name string, data []byte) (*Doc, error) {
+	return loadBytes(name, data, false)
+}
+
+// LoadBytesEmbed reads uploaded/dropped bytes for embedded mode, allowing code languages and UTF-8 text fallback.
+func LoadBytesEmbed(name string, data []byte) (*Doc, error) {
+	return loadBytes(name, data, true)
+}
+
+func loadBytes(name string, data []byte, allowAnyText bool) (*Doc, error) {
 	var doc *Doc
 	var err error
 	ext := extOf(name)
@@ -151,9 +198,13 @@ func LoadBytes(name string, data []byte) (*Doc, error) {
 		doc, err = loadDOCX(bytes.NewReader(data), int64(len(data)), name, "")
 	case ".md", ".markdown":
 		doc, err = loadMDBytes(name, data, "")
+	case ".xls", ".doc":
+		return nil, extErr(name)
 	default:
 		if _, ok := TextLangForExt(ext); ok {
 			doc, err = loadTextBytes(name, data, "")
+		} else if allowAnyText {
+			doc, err = loadEmbedTextBytes(name, data, "")
 		} else {
 			return nil, extErr(name)
 		}

@@ -64,10 +64,19 @@ export interface Block {
   rows?: string[][];
 }
 
-export type TextLang = "yaml" | "xml" | "json" | "jsonl" | "sql" | "txt";
+export type CoreTextLang = "yaml" | "xml" | "json" | "jsonl" | "sql" | "txt";
+export type CodeTextLang =
+  | "java"
+  | "go"
+  | "rust"
+  | "typescript"
+  | "tsx"
+  | "javascript"
+  | "jsx";
+export type TextLang = CoreTextLang | CodeTextLang;
 
 export interface Doc {
-  kind: string; // "xlsx" | "docx" | "csv" | "md" | "text"
+  kind: string; // "xlsx" | "docx" | "csv" | "md" | "text" | "web"
   name: string;
   path: string;
   sheets?: Sheet[];
@@ -82,6 +91,7 @@ export interface Doc {
 export type ThemeMode = "system" | "light" | "dark";
 export type ToolbarPos = "top" | "bottom" | "left" | "right";
 export type UiStyle = "macos" | "ascii";
+export type SidebarSide = "left" | "right";
 
 export interface RecentItem {
   path: string;
@@ -90,10 +100,36 @@ export interface RecentItem {
   openedAt: number;
 }
 
+export interface RecentFolder {
+  path: string;
+  name: string;
+  openedAt: number;
+}
+
+export interface FolderEntry {
+  name: string;
+  path: string;
+  relPath: string;
+  isDir: boolean;
+  kind?: string;
+  size?: number;
+  modTime?: number;
+  children?: FolderEntry[];
+}
+
+export interface FolderListing {
+  path: string;
+  name: string;
+  entries: FolderEntry[];
+  fileCount: number;
+  truncated?: boolean;
+}
+
 export interface Prefs {
   theme: ThemeMode;
   zoom: number;
   recent: RecentItem[];
+  recentFolders: RecentFolder[];
   toolbarPos?: ToolbarPos;
   mdBg?: string;
   mdWidth?: number;
@@ -103,6 +139,9 @@ export interface Prefs {
   bgOpacity?: number;
   bgImage?: string;
   bgImageOpacity?: number;
+  sidebarSide?: SidebarSide;
+  sidebarWidth?: number;
+  webHistoryRetentionDays?: WebHistoryRetentionDays;
 }
 
 export interface SaveResult {
@@ -120,8 +159,20 @@ export type MdPasteResult =
   | { kind: "image"; images?: MdImageRef[]; src?: string; alt?: string }
   | { kind: "text"; text: string };
 
+export function apiBasePrefix(): string {
+  if (typeof window === "undefined" || !window.location?.pathname) return "";
+  const p = window.location.pathname;
+  const dir = p.endsWith("/") ? p.slice(0, -1) : p.slice(0, Math.max(0, p.lastIndexOf("/")));
+  return dir === "/" ? "" : dir;
+}
+
+export function apiUrl(path: string): string {
+  const normalized = path.startsWith("/") ? path : `/${path}`;
+  return `${apiBasePrefix()}${normalized}`;
+}
+
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
-  const r = await fetch(path, init);
+  const r = await fetch(apiUrl(path), { credentials: "same-origin", ...init });
   const body: unknown = await r.json().catch(() => ({}));
   if (!r.ok) {
     const msg = (body as { error?: string }).error;
@@ -206,7 +257,7 @@ export const mdPickImages = (docPath: string) =>
 export function mdImagePreviewUrl(rawSrc: string, docPath: string): string {
   if (!rawSrc) return "";
   if (/^(?:https?:|data:image\/)/i.test(rawSrc)) return rawSrc;
-  return `/api/md-image?src=${encodeURIComponent(rawSrc)}&doc=${encodeURIComponent(docPath)}`;
+  return apiUrl(`/api/md-image?src=${encodeURIComponent(rawSrc)}&doc=${encodeURIComponent(docPath)}`);
 }
 
 export const quit = () => post<Record<string, never>>("/api/quit");
@@ -224,6 +275,9 @@ export const setPrefs = (patch: {
   monoFont?: string;
   bgOpacity?: number;
   bgImageOpacity?: number;
+  sidebarSide?: SidebarSide;
+  sidebarWidth?: number;
+  webHistoryRetentionDays?: WebHistoryRetentionDays;
 }) => post<Prefs>("/api/prefs", patch);
 
 export const listFonts = () => req<{ fonts: string[] }>("/api/fonts");
@@ -240,18 +294,232 @@ export const uploadBgImage = (name: string, data: ArrayBuffer) =>
 export const clearBgImage = () => req<Prefs>("/api/bg-image", { method: "DELETE" });
 
 export const bgImageUrl = (version: string): string =>
-  `/api/bg-image?v=${encodeURIComponent(version)}`;
+  apiUrl(`/api/bg-image?v=${encodeURIComponent(version)}`);
 
 export const removeRecent = (args: { path?: string; all?: boolean }) =>
   post<Prefs>("/api/recent/remove", args);
 
+export const dialogOpenFolder = () =>
+  post<FolderListing | { cancelled: true }>("/api/dialog-open-folder");
+
+export const listFolder = (path: string, recordRecent = true) =>
+  post<FolderListing>("/api/folder/list", { path, recordRecent });
+
+export const removeRecentFolder = (args: { path?: string; all?: boolean }) =>
+  post<Prefs>("/api/recent-folders/remove", args);
+
 export const rename = (path: string, newName: string) =>
   post<{ path: string; name: string }>("/api/rename", { path, newName });
 
-export const reveal = (path: string) =>
-  post<Record<string, never>>("/api/reveal", { path });
+export const reveal = (path: string, allowDir?: boolean) =>
+  post<Record<string, never>>("/api/reveal", allowDir ? { path, allowDir: true } : { path });
 
 export const setTitle = (title: string) =>
   post<Record<string, never>>("/api/title", { title });
 
-export const pendingOpens = () => req<{ paths: string[] }>("/api/pending-opens");
+export type WebProvider =
+  | "kdocs"
+  | "feishu"
+  | "dingtalk"
+  | "tencent"
+  | "notion"
+  | "yuque"
+  | "google"
+  | "web";
+
+export type WebGroupColor =
+  | ""
+  | "blue"
+  | "green"
+  | "amber"
+  | "purple"
+  | "rose"
+  | "slate";
+
+export interface WebDocGroup {
+  id: string;
+  name: string;
+  color?: WebGroupColor;
+  createdAt: number;
+  order: number;
+}
+
+export interface WebDocItem {
+  id: string;
+  url: string;
+  canonicalUrl: string;
+  title: string;
+  alias?: string;
+  provider: WebProvider;
+  groupId?: string;
+  tags: string[];
+  note?: string;
+  pinned?: boolean;
+  visitCount: number;
+  firstVisitedAt: number;
+  lastVisitedAt: number;
+}
+
+export type WebHistoryRetentionDays = 3 | 7;
+
+export interface WebHistoryEntry {
+  id: string;
+  day: string;
+  url: string;
+  canonicalUrl: string;
+  title: string;
+  provider: WebProvider;
+  visitedAt: number;
+  visitCount: number;
+}
+
+export interface WebHistorySnapshot {
+  retentionDays: WebHistoryRetentionDays;
+  entries: WebHistoryEntry[];
+}
+
+export interface WebDocsLibrary {
+  groups: WebDocGroup[];
+  items: WebDocItem[];
+}
+
+export interface PendingWebOpen {
+  url: string;
+  group?: string;
+  title?: string;
+}
+
+export type WebTabEvent =
+  | {
+      type: "state";
+      tabId: string;
+      url: string;
+      title: string;
+      loading: boolean;
+      committed?: boolean;
+      progress: number;
+      canGoBack: boolean;
+      canGoForward: boolean;
+    }
+  | { type: "new-tab"; tabId: string; url: string }
+  | { type: "focus"; tabId: string }
+  | { type: "download-finished"; tabId: string; path: string; filename: string }
+  | { type: "load-error"; tabId: string; message: string; code?: number };
+
+export interface WebTabBoundsPayload {
+  tabId: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  visible: boolean;
+}
+
+export interface WebTabActionPayload {
+  tabId: string;
+  action:
+    | "back"
+    | "forward"
+    | "reload"
+    | "stop"
+    | "navigate"
+    | "zoom"
+    | "find"
+    | "clear-find"
+    | "focus"
+    | "close";
+  url?: string;
+  zoom?: number;
+  query?: string;
+  backwards?: boolean;
+}
+
+export const pendingOpens = () =>
+  req<{ paths: string[]; urls?: PendingWebOpen[] }>("/api/pending-opens");
+
+export const getWebDocs = () => req<WebDocsLibrary>("/api/webdocs");
+
+export const visitWebDoc = (body: {
+  url: string;
+  title?: string;
+  groupId?: string;
+  groupName?: string;
+  tags?: string[];
+  note?: string;
+  alias?: string;
+  updateTitleOnly?: boolean;
+}) =>
+  post<{ item?: WebDocItem; skipped?: boolean; library: WebDocsLibrary }>(
+    "/api/webdocs/visit",
+    body
+  );
+
+export const updateWebDoc = (body: {
+  id: string;
+  alias?: string;
+  groupId?: string;
+  tags?: string[];
+  note?: string;
+  pinned?: boolean;
+  title?: string;
+}) => post<{ item: WebDocItem; library: WebDocsLibrary }>("/api/webdocs/update", body);
+
+export const deleteWebDoc = (body: { id?: string; clearHistory?: boolean }) =>
+  post<WebDocsLibrary>("/api/webdocs/delete", body);
+
+export const createWebDocGroup = (body: { name: string; color?: WebGroupColor }) =>
+  post<{ group: WebDocGroup; library: WebDocsLibrary }>("/api/webdocs/groups/create", body);
+
+export const updateWebDocGroup = (body: {
+  id: string;
+  name?: string;
+  color?: WebGroupColor;
+}) => post<{ group: WebDocGroup; library: WebDocsLibrary }>("/api/webdocs/groups/update", body);
+
+export const deleteWebDocGroup = (id: string) =>
+  post<WebDocsLibrary>("/api/webdocs/groups/delete", { id });
+
+export const getWebHistory = () => req<WebHistorySnapshot>("/api/webhistory");
+
+export const recordWebHistory = (body: {
+  url: string;
+  title?: string;
+  updateTitleOnly?: boolean;
+}) =>
+  post<{
+    entry?: WebHistoryEntry;
+    skipped?: boolean;
+    retentionDays: WebHistoryRetentionDays;
+  }>("/api/webhistory/visit", body);
+
+export const deleteWebHistory = (body: {
+  id?: string;
+  day?: string;
+  all?: boolean;
+}) => post<WebHistorySnapshot>("/api/webhistory/delete", body);
+
+export const openExternal = (url: string) =>
+  post<Record<string, never>>("/api/open-external", { url });
+
+export const webTabCapabilities = () =>
+  req<{ supported: boolean }>("/api/webtab/capabilities");
+
+export const webTabOpen = (
+  tabId: string,
+  url: string,
+  bounds?: Omit<WebTabBoundsPayload, "tabId">
+) =>
+  post<{ supported: boolean }>("/api/webtab/open", {
+    tabId,
+    url,
+    ...(bounds ? { hasBounds: true, ...bounds } : {}),
+  });
+
+export const webTabBounds = (bounds: WebTabBoundsPayload) =>
+  post<Record<string, never>>("/api/webtab/bounds", bounds);
+
+export const webTabAction = (payload: WebTabActionPayload) =>
+  post<Record<string, never>>("/api/webtab/action", payload);
+
+export const webTabSuspend = (suspended: boolean) =>
+  post<{ snapshots: Record<string, string> }>("/api/webtab/suspend", { suspended });

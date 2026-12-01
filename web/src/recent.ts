@@ -1,5 +1,11 @@
-import type { RecentItem } from "./api";
+import type { RecentFolder, RecentItem, WebDocGroup, WebDocItem } from "./api";
 import { ICONS, closePopovers, openPopover } from "./ui";
+import {
+  WEB_PROVIDERS,
+  displayWebDocTitle,
+  formatWebUrlHost,
+  normalizeInputWebUrl,
+} from "./webDocs";
 
 export type BadgeKind =
   | "xlsx"
@@ -12,6 +18,13 @@ export type BadgeKind =
   | "xml"
   | "sql"
   | "txt";
+
+export function iconForBadgeKind(kind: BadgeKind): string {
+  if (kind === "md") return ICONS.md;
+  if (kind === "docx") return ICONS.doc;
+  if (kind === "xlsx" || kind === "csv") return ICONS.sheet;
+  return ICONS.codeFile;
+}
 
 export function badgeKind(kind: string, name: string): BadgeKind {
   const dotIdx = name.lastIndexOf(".");
@@ -65,56 +78,250 @@ export function formatRelativeTime(ts: number): string {
 
 export interface RecentPopoverOpts {
   items: RecentItem[];
+  folders: RecentFolder[];
+  webDocs?: WebDocItem[];
+  webGroups?: WebDocGroup[];
   currentPath?: string;
+  currentFolderPath?: string;
+  currentWebUrl?: string;
   openPaths?: Set<string>;
+  openWebUrls?: Set<string>;
   inEditor: boolean;
   autoFocus?: boolean;
   onOpen: (path: string) => void;
+  onOpenFolder: (path: string) => void;
+  onOpenWebDoc?: (url: string) => void;
   onReveal?: (path: string) => void;
+  onRevealFolder?: (path: string) => void;
+  onOpenExternalWebDoc?: (url: string) => void;
   onRemove: (path: string) => Promise<RecentItem[]>;
+  onRemoveFolder: (path: string) => Promise<RecentFolder[]>;
+  onRemoveWebDoc?: (id: string) => Promise<WebDocItem[]>;
   onClear: () => Promise<RecentItem[]>;
+  onClearFolders: () => Promise<RecentFolder[]>;
+  onClearWebHistory?: () => Promise<WebDocItem[]>;
   onOpenDialog: () => void;
+  onOpenFolderDialog: () => void;
+  onOpenWebUrlDialog?: () => void;
   onClose?: () => void;
 }
 
 const ACTION_BTN_SELECTOR =
-  "button.recent-item-reveal, button.recent-item-del, button.recent-pop-clear, button.recent-search-clear, button.recent-empty-btn";
+  "button.recent-item-reveal, button.recent-item-del, button.recent-pop-clear, button.recent-pop-tab, button.recent-search-clear, button.recent-empty-btn";
 
 function setHidden(el: HTMLElement, hidden: boolean): void {
   el.classList.toggle("hidden", hidden);
   el.hidden = hidden;
 }
 
+function makePopoverRowBase(opts: {
+  iconClass: string;
+  iconSvg: string;
+  name: string;
+  path: string;
+  subtitle?: string;
+  openedAt: number;
+  isCurrent: boolean;
+  isOpen?: boolean;
+  badgeClass: string;
+  badgeRawClass?: string;
+  badgeText: string;
+  selected: boolean;
+  revealTitle?: string;
+  revealIcon?: string;
+  onReveal?: () => void;
+  onRemove: () => Promise<void>;
+  onSelect: () => void;
+  onFocusOrHover: () => void;
+}): HTMLElement {
+  const row = document.createElement("div");
+  row.className =
+    "recent-pop-item" +
+    (opts.isCurrent ? " is-current" : "") +
+    (opts.selected ? " selected" : "");
+  row.setAttribute("role", "button");
+  row.tabIndex = 0;
+
+  const iconEl = document.createElement("span");
+  iconEl.className = `recent-item-icon ${opts.iconClass}`;
+  iconEl.innerHTML = opts.iconSvg;
+
+  const info = document.createElement("div");
+  info.className = "recent-item-info";
+
+  const nameRow = document.createElement("div");
+  nameRow.className = "recent-item-name-row";
+
+  const nameEl = document.createElement("span");
+  nameEl.className = "recent-item-name";
+  nameEl.textContent = opts.name;
+  nameRow.appendChild(nameEl);
+
+  if (opts.isCurrent) {
+    const curTag = document.createElement("span");
+    curTag.className = "recent-current-tag";
+    curTag.textContent = "当前";
+    nameRow.appendChild(curTag);
+  } else if (opts.isOpen) {
+    const openTag = document.createElement("span");
+    openTag.className = "recent-open-tag";
+    openTag.textContent = "已打开";
+    nameRow.appendChild(openTag);
+  }
+
+  const badge = document.createElement("span");
+  badge.className = opts.badgeRawClass ?? `w-badge ${opts.badgeClass}`;
+  badge.textContent = opts.badgeText;
+  nameRow.appendChild(badge);
+
+  const pathEl = document.createElement("div");
+  pathEl.className = "recent-item-path";
+  pathEl.textContent = opts.subtitle ?? formatDir(opts.path);
+  pathEl.title = opts.path;
+
+  info.append(nameRow, pathEl);
+
+  const timeEl = document.createElement("span");
+  timeEl.className = "recent-item-time";
+  timeEl.textContent = formatRelativeTime(opts.openedAt);
+
+  let revealBtn: HTMLButtonElement | null = null;
+  if (opts.onReveal && opts.revealTitle) {
+    revealBtn = document.createElement("button");
+    revealBtn.type = "button";
+    revealBtn.className = "recent-item-reveal";
+    revealBtn.title = opts.revealTitle;
+    revealBtn.setAttribute("aria-label", opts.revealTitle);
+    revealBtn.innerHTML = opts.revealIcon ?? ICONS.reveal;
+    revealBtn.onclick = (e) => {
+      e.stopPropagation();
+      closePopovers();
+      opts.onReveal?.();
+    };
+    revealBtn.onkeydown = (e) => {
+      if (e.key === "Enter" || e.key === " ") e.stopPropagation();
+    };
+  }
+
+  const delBtn = document.createElement("button");
+  delBtn.type = "button";
+  delBtn.className = "recent-item-del";
+  delBtn.title = "从历史中移除";
+  delBtn.setAttribute("aria-label", "移除");
+  delBtn.innerHTML = ICONS.close;
+  delBtn.onclick = async (e) => {
+    e.stopPropagation();
+    await opts.onRemove();
+  };
+  delBtn.onkeydown = (e) => {
+    if (e.key === "Enter" || e.key === " ") e.stopPropagation();
+  };
+
+  row.onmouseenter = opts.onFocusOrHover;
+  row.onfocus = opts.onFocusOrHover;
+  row.onclick = () => {
+    closePopovers();
+    opts.onSelect();
+  };
+  row.onkeydown = (e) => {
+    if (e.key !== " ") return;
+    if (e.target !== row && e.target instanceof Element && e.target.closest("button")) {
+      return;
+    }
+    e.preventDefault();
+    closePopovers();
+    opts.onSelect();
+  };
+
+  if (revealBtn) {
+    row.append(iconEl, info, timeEl, revealBtn, delBtn);
+  } else {
+    row.append(iconEl, info, timeEl, delBtn);
+  }
+  return row;
+}
+
+function matchesWebDocQuery(
+  item: WebDocItem,
+  q: string,
+  groupById: Map<string, WebDocGroup>
+): boolean {
+  const prov = WEB_PROVIDERS[item.provider] ?? WEB_PROVIDERS.web;
+  const groupName = item.groupId ? (groupById.get(item.groupId)?.name ?? "") : "";
+  const haystack = [
+    item.title,
+    item.alias ?? "",
+    item.url,
+    item.canonicalUrl,
+    item.note ?? "",
+    ...item.tags,
+    prov.label,
+    prov.shortLabel,
+    groupName,
+  ]
+    .join("\n")
+    .toLowerCase();
+  return haystack.includes(q);
+}
+
 export function openRecentPopover(anchor: HTMLElement, opts: RecentPopoverOpts): void {
   let items = [...opts.items];
+  let folders = [...opts.folders];
+  let webDocs = [...(opts.webDocs ?? [])];
+  const groupById = new Map((opts.webGroups ?? []).map((g) => [g.id, g]));
+  let activeTab: "files" | "folders" | "web" =
+    items.length === 0 && folders.length === 0 && webDocs.length > 0
+      ? "web"
+      : items.length === 0 && folders.length > 0
+        ? "folders"
+        : "files";
   let query = "";
   let selectedIdx = 0;
   let busy = false;
-  let currentFiltered: RecentItem[] = [];
+  let currentFiltered: Array<RecentItem | RecentFolder | WebDocItem> = [];
   let rowEls: HTMLElement[] = [];
 
   const pop = document.createElement("div");
   pop.className = "popover recent-popover";
   pop.setAttribute("role", "dialog");
-  pop.setAttribute("aria-label", "历史打开文件");
+  pop.setAttribute("aria-label", "历史记录");
 
   /* ---- Header ---- */
   const headEl = document.createElement("div");
   headEl.className = "recent-pop-head";
 
-  const titleEl = document.createElement("span");
-  titleEl.className = "recent-pop-title";
-  titleEl.textContent = "历史打开文件";
+  const tabsEl = document.createElement("div");
+  tabsEl.className = "recent-pop-tabs";
+  tabsEl.setAttribute("role", "tablist");
 
-  const countEl = document.createElement("span");
-  countEl.className = "recent-pop-count";
+  const makeTabBtn = (
+    tab: "files" | "folders" | "web",
+    label: string
+  ): { btn: HTMLButtonElement; countEl: HTMLSpanElement } => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "recent-pop-tab";
+    btn.setAttribute("role", "tab");
+    const textSpan = document.createElement("span");
+    textSpan.textContent = label;
+    const countEl = document.createElement("span");
+    countEl.className = "recent-pop-count";
+    btn.append(textSpan, countEl);
+    btn.onclick = () => switchTab(tab);
+    return { btn, countEl };
+  };
+
+  const fileTab = makeTabBtn("files", "文件");
+  const folderTab = makeTabBtn("folders", "文件夹");
+  const webTab = makeTabBtn("web", "网页收藏");
+  tabsEl.append(fileTab.btn, folderTab.btn, webTab.btn);
 
   const clearBtn = document.createElement("button");
   clearBtn.type = "button";
   clearBtn.className = "recent-pop-clear";
   clearBtn.textContent = "清空";
 
-  headEl.append(titleEl, countEl, clearBtn);
+  headEl.append(tabsEl, clearBtn);
 
   /* ---- Search ---- */
   const searchWrap = document.createElement("div");
@@ -127,10 +334,8 @@ export function openRecentPopover(anchor: HTMLElement, opts: RecentPopoverOpts):
   const searchInput = document.createElement("input");
   searchInput.className = "recent-search-input";
   searchInput.type = "text";
-  searchInput.placeholder = "搜索文件名或路径…";
   searchInput.spellcheck = false;
   searchInput.autocomplete = "off";
-  searchInput.setAttribute("aria-label", "搜索文件名或路径");
 
   const searchClearBtn = document.createElement("button");
   searchClearBtn.type = "button";
@@ -149,8 +354,6 @@ export function openRecentPopover(anchor: HTMLElement, opts: RecentPopoverOpts):
   footEl.className = "recent-pop-foot";
 
   const footLeft = document.createElement("span");
-  footLeft.textContent = opts.inEditor ? "点击在新标签页打开" : "点击打开文档";
-
   const footRight = document.createElement("span");
   footRight.textContent = "↑↓ 选择 · Enter 打开";
 
@@ -158,10 +361,18 @@ export function openRecentPopover(anchor: HTMLElement, opts: RecentPopoverOpts):
 
   pop.append(headEl, searchWrap, listEl, footEl);
 
-  const getFiltered = (): RecentItem[] => {
+  const activeItems = (): Array<RecentItem | RecentFolder | WebDocItem> =>
+    activeTab === "files" ? items : activeTab === "folders" ? folders : webDocs;
+
+  const getFiltered = (): Array<RecentItem | RecentFolder | WebDocItem> => {
     const q = query.trim().toLowerCase();
-    if (!q) return items;
-    return items.filter(
+    if (activeTab === "web") {
+      if (!q) return webDocs;
+      return webDocs.filter((it) => matchesWebDocQuery(it, q, groupById));
+    }
+    const list = activeTab === "files" ? items : folders;
+    if (!q) return list;
+    return list.filter(
       (it) => it.name.toLowerCase().includes(q) || it.path.toLowerCase().includes(q)
     );
   };
@@ -183,7 +394,7 @@ export function openRecentPopover(anchor: HTMLElement, opts: RecentPopoverOpts):
   const restoreFocusIfLost = (hadFocus: boolean): void => {
     if (!hadFocus || pop.contains(document.activeElement)) return;
     const selectedRow = rowEls[selectedIdx];
-    if (items.length >= 4) {
+    if (activeItems().length >= 4) {
       searchInput.focus();
     } else if (selectedRow) {
       selectedRow.focus();
@@ -192,45 +403,147 @@ export function openRecentPopover(anchor: HTMLElement, opts: RecentPopoverOpts):
     }
   };
 
+  const removeEntry = async (targetKey: string): Promise<void> => {
+    if (busy) return;
+    busy = true;
+    const hadFocus = pop.contains(document.activeElement);
+    try {
+      if (activeTab === "files") {
+        items = [...(await opts.onRemove(targetKey))];
+      } else if (activeTab === "folders") {
+        folders = [...(await opts.onRemoveFolder(targetKey))];
+      } else if (opts.onRemoveWebDoc) {
+        webDocs = [...(await opts.onRemoveWebDoc(targetKey))];
+      }
+      if (!pop.isConnected) return;
+      if (activeItems().length < 4 && query !== "") {
+        query = "";
+        searchInput.value = "";
+      }
+      const nextFiltered = getFiltered();
+      selectedIdx =
+        nextFiltered.length === 0
+          ? 0
+          : Math.min(selectedIdx, nextFiltered.length - 1);
+      render();
+      restoreFocusIfLost(hadFocus);
+    } catch {
+      /* caller handles errors */
+    } finally {
+      busy = false;
+    }
+  };
+
+  const renderEmptyState = (
+    iconSvg: string,
+    title: string,
+    sub: string,
+    btnText: string,
+    onAction: () => void
+  ): void => {
+    const empty = document.createElement("div");
+    empty.className = "recent-pop-empty";
+
+    const emptyIcon = document.createElement("span");
+    emptyIcon.className = "recent-empty-icon";
+    emptyIcon.innerHTML = iconSvg;
+
+    const emptyTitle = document.createElement("div");
+    emptyTitle.className = "recent-empty-title";
+    emptyTitle.textContent = title;
+
+    const emptySub = document.createElement("div");
+    emptySub.className = "recent-empty-sub";
+    emptySub.textContent = sub;
+
+    const emptyBtn = document.createElement("button");
+    emptyBtn.type = "button";
+    emptyBtn.className = "recent-empty-btn";
+    emptyBtn.textContent = btnText;
+    emptyBtn.onclick = () => {
+      closePopovers();
+      onAction();
+    };
+
+    empty.append(emptyIcon, emptyTitle, emptySub, emptyBtn);
+    listEl.appendChild(empty);
+  };
+
+  const currentWebCanon = opts.currentWebUrl
+    ? (normalizeInputWebUrl(opts.currentWebUrl)?.canonicalUrl ?? opts.currentWebUrl)
+    : undefined;
+
   const render = (): void => {
-    countEl.textContent = items.length > 0 ? String(items.length) : "";
-    setHidden(countEl, items.length === 0);
-    setHidden(clearBtn, items.length === 0);
-    setHidden(searchWrap, items.length < 4);
+    const isFiles = activeTab === "files";
+    const isFolders = activeTab === "folders";
+    const isWeb = activeTab === "web";
+    const list = activeItems();
+
+    fileTab.btn.classList.toggle("active", isFiles);
+    fileTab.btn.setAttribute("aria-selected", String(isFiles));
+    fileTab.countEl.textContent = String(items.length);
+
+    folderTab.btn.classList.toggle("active", isFolders);
+    folderTab.btn.setAttribute("aria-selected", String(isFolders));
+    folderTab.countEl.textContent = String(folders.length);
+
+    webTab.btn.classList.toggle("active", isWeb);
+    webTab.btn.setAttribute("aria-selected", String(isWeb));
+    webTab.countEl.textContent = String(webDocs.length);
+
+    const searchPlaceholder = isFiles
+      ? "搜索文件名或路径…"
+      : isFolders
+        ? "搜索文件夹名或路径…"
+        : "搜索标题、别名、标签、分组或链接…";
+    searchInput.placeholder = searchPlaceholder;
+    searchInput.setAttribute("aria-label", searchPlaceholder.replace("…", ""));
+    footLeft.textContent = isFiles
+      ? opts.inEditor
+        ? "点击在新标签页打开"
+        : "点击打开文档"
+      : isFolders
+        ? "点击切换当前文件夹"
+        : opts.inEditor
+          ? "点击在新标签页打开"
+          : "点击打开网页";
+
+    clearBtn.textContent = isWeb ? "清空历史" : "清空";
+    setHidden(clearBtn, list.length === 0 || (isWeb && !opts.onClearWebHistory));
+    setHidden(searchWrap, list.length < 4);
     setHidden(searchClearBtn, query === "");
-    setHidden(footEl, items.length === 0);
+    setHidden(footEl, list.length === 0);
 
     currentFiltered = getFiltered();
     listEl.innerHTML = "";
     rowEls = [];
 
-    if (items.length === 0) {
-      const empty = document.createElement("div");
-      empty.className = "recent-pop-empty";
-
-      const emptyIcon = document.createElement("span");
-      emptyIcon.className = "recent-empty-icon";
-      emptyIcon.innerHTML = ICONS.clock;
-
-      const emptyTitle = document.createElement("div");
-      emptyTitle.className = "recent-empty-title";
-      emptyTitle.textContent = "暂无历史打开文件";
-
-      const emptySub = document.createElement("div");
-      emptySub.className = "recent-empty-sub";
-      emptySub.textContent = "打开或保存本地文档后将自动记录";
-
-      const emptyBtn = document.createElement("button");
-      emptyBtn.type = "button";
-      emptyBtn.className = "recent-empty-btn";
-      emptyBtn.textContent = "打开本地文件…";
-      emptyBtn.onclick = () => {
-        closePopovers();
-        opts.onOpenDialog();
-      };
-
-      empty.append(emptyIcon, emptyTitle, emptySub, emptyBtn);
-      listEl.appendChild(empty);
+    if (list.length === 0) {
+      if (isFiles) {
+        renderEmptyState(
+          ICONS.clock,
+          "暂无历史打开文件",
+          "打开或保存本地文档后将自动记录",
+          "打开本地文件…",
+          opts.onOpenDialog
+        );
+      } else if (isFolders) {
+        renderEmptyState(
+          ICONS.folder,
+          "暂无历史文件夹",
+          "打开本地文件夹后将自动记录",
+          "打开文件夹…",
+          opts.onOpenFolderDialog
+        );
+      } else {
+        renderEmptyState(
+          ICONS.globe,
+          "暂无网页记录",
+          "手动导入或归类网页后将显示在此处",
+          "打开网页…",
+          () => opts.onOpenWebUrlDialog?.()
+        );
+      }
       return;
     }
 
@@ -240,161 +553,124 @@ export function openRecentPopover(anchor: HTMLElement, opts: RecentPopoverOpts):
 
       const emptyTitle = document.createElement("div");
       emptyTitle.className = "recent-empty-title";
-      emptyTitle.textContent = "未找到匹配的历史文件";
+      emptyTitle.textContent = isFiles
+        ? "未找到匹配的历史文件"
+        : isFolders
+          ? "未找到匹配的历史文件夹"
+          : "未找到匹配的网页";
 
       empty.appendChild(emptyTitle);
       listEl.appendChild(empty);
       return;
     }
 
-    currentFiltered.forEach((item, idx) => {
-      const kind = badgeKind(item.kind, item.name);
-      const isCurrent = Boolean(opts.currentPath && item.path === opts.currentPath);
-
-      const row = document.createElement("div");
-      row.className =
-        "recent-pop-item" +
-        (isCurrent ? " is-current" : "") +
-        (idx === selectedIdx ? " selected" : "");
-      row.setAttribute("role", "button");
-      row.tabIndex = 0;
-
-      const iconEl = document.createElement("span");
-      iconEl.className = `recent-item-icon ${kind}`;
-      iconEl.innerHTML =
-        kind === "md"
-          ? ICONS.md
-          : kind === "docx"
-            ? ICONS.doc
-            : kind === "xlsx" || kind === "csv"
-              ? ICONS.sheet
-              : ICONS.codeFile;
-
-      const info = document.createElement("div");
-      info.className = "recent-item-info";
-
-      const nameRow = document.createElement("div");
-      nameRow.className = "recent-item-name-row";
-
-      const nameEl = document.createElement("span");
-      nameEl.className = "recent-item-name";
-      nameEl.textContent = item.name;
-      nameRow.appendChild(nameEl);
-
-      if (isCurrent) {
-        const curTag = document.createElement("span");
-        curTag.className = "recent-current-tag";
-        curTag.textContent = "当前";
-        nameRow.appendChild(curTag);
-      } else if (opts.openPaths?.has(item.path)) {
-        const openTag = document.createElement("span");
-        openTag.className = "recent-open-tag";
-        openTag.textContent = "已打开";
-        nameRow.appendChild(openTag);
-      }
-
-      const badge = document.createElement("span");
-      badge.className = `w-badge ${kind}`;
-      badge.textContent = kind.toUpperCase();
-      nameRow.appendChild(badge);
-
-      const pathEl = document.createElement("div");
-      pathEl.className = "recent-item-path";
-      pathEl.textContent = formatDir(item.path);
-      pathEl.title = item.path;
-
-      info.append(nameRow, pathEl);
-
-      const timeEl = document.createElement("span");
-      timeEl.className = "recent-item-time";
-      timeEl.textContent = formatRelativeTime(item.openedAt);
-
-      let revealBtn: HTMLButtonElement | null = null;
-      if (opts.onReveal) {
-        revealBtn = document.createElement("button");
-        revealBtn.type = "button";
-        revealBtn.className = "recent-item-reveal";
-        revealBtn.title = "打开文件所在位置";
-        revealBtn.setAttribute("aria-label", "打开文件所在位置");
-        revealBtn.innerHTML = ICONS.reveal;
-        revealBtn.onclick = (e) => {
-          e.stopPropagation();
-          closePopovers();
-          opts.onReveal?.(item.path);
-        };
-        revealBtn.onkeydown = (e) => {
-          if (e.key === "Enter" || e.key === " ") e.stopPropagation();
-        };
-      }
-
-      const delBtn = document.createElement("button");
-      delBtn.type = "button";
-      delBtn.className = "recent-item-del";
-      delBtn.title = "从历史中移除";
-      delBtn.setAttribute("aria-label", "移除");
-      delBtn.innerHTML = ICONS.close;
-      delBtn.onclick = async (e) => {
-        e.stopPropagation();
-        if (busy) return;
-        busy = true;
-        const hadFocus = pop.contains(document.activeElement);
-        try {
-          items = [...(await opts.onRemove(item.path))];
-          if (!pop.isConnected) return;
-          if (items.length < 4 && query !== "") {
-            query = "";
-            searchInput.value = "";
-          }
-          const nextFiltered = getFiltered();
-          selectedIdx =
-            nextFiltered.length === 0
-              ? 0
-              : Math.min(selectedIdx, nextFiltered.length - 1);
-          render();
-          restoreFocusIfLost(hadFocus);
-        } catch {
-          /* caller handles errors */
-        } finally {
-          busy = false;
-        }
-      };
-      delBtn.onkeydown = (e) => {
-        if (e.key === "Enter" || e.key === " ") e.stopPropagation();
-      };
-
-      row.onmouseenter = () => {
+    currentFiltered.forEach((entry, idx) => {
+      const onFocusOrHover = (): void => {
         if (selectedIdx !== idx) updateSelected(idx, false);
       };
-      row.onfocus = () => {
-        if (selectedIdx !== idx) updateSelected(idx, false);
-      };
-      row.onclick = () => {
-        closePopovers();
-        opts.onOpen(item.path);
-      };
-      row.onkeydown = (e) => {
-        if (e.key === " ") {
-          if (
-            e.target !== row &&
-            e.target instanceof Element &&
-            e.target.closest("button")
-          ) {
-            return;
-          }
-          e.preventDefault();
-          closePopovers();
-          opts.onOpen(item.path);
-        }
-      };
 
-      if (revealBtn) {
-        row.append(iconEl, info, timeEl, revealBtn, delBtn);
-      } else {
-        row.append(iconEl, info, timeEl, delBtn);
-      }
+      const row = isFiles
+        ? (() => {
+            const item = entry as RecentItem;
+            const kind = badgeKind(item.kind, item.name);
+            return makePopoverRowBase({
+              iconClass: kind,
+              iconSvg: iconForBadgeKind(kind),
+              name: item.name,
+              path: item.path,
+              openedAt: item.openedAt,
+              isCurrent: Boolean(opts.currentPath && item.path === opts.currentPath),
+              isOpen: opts.openPaths?.has(item.path),
+              badgeClass: kind,
+              badgeText: kind.toUpperCase(),
+              selected: idx === selectedIdx,
+              revealTitle: opts.onReveal ? "打开文件所在位置" : undefined,
+              onReveal: opts.onReveal ? () => opts.onReveal?.(item.path) : undefined,
+              onRemove: () => removeEntry(item.path),
+              onSelect: () => opts.onOpen(item.path),
+              onFocusOrHover,
+            });
+          })()
+        : isFolders
+          ? (() => {
+              const folder = entry as RecentFolder;
+              return makePopoverRowBase({
+                iconClass: "folder",
+                iconSvg: ICONS.folder,
+                name: folder.name,
+                path: folder.path,
+                openedAt: folder.openedAt,
+                isCurrent: Boolean(
+                  opts.currentFolderPath && folder.path === opts.currentFolderPath
+                ),
+                badgeClass: "folder",
+                badgeText: "FOLDER",
+                selected: idx === selectedIdx,
+                revealTitle: opts.onRevealFolder ? "在 Finder 中显示" : undefined,
+                onReveal: opts.onRevealFolder
+                  ? () => opts.onRevealFolder?.(folder.path)
+                  : undefined,
+                onRemove: () => removeEntry(folder.path),
+                onSelect: () => opts.onOpenFolder(folder.path),
+                onFocusOrHover,
+              });
+            })()
+          : (() => {
+              const item = entry as WebDocItem;
+              const provMeta = WEB_PROVIDERS[item.provider] ?? WEB_PROVIDERS.web;
+              const group = item.groupId ? groupById.get(item.groupId) : undefined;
+              const host = formatWebUrlHost(item.url) || item.url;
+              const subtitleParts = [
+                group?.name,
+                host,
+                item.tags.length > 0 ? item.tags.slice(0, 2).map((t) => `#${t}`).join(" ") : "",
+              ].filter(Boolean);
+              const isCurrent = Boolean(
+                currentWebCanon &&
+                  (item.canonicalUrl === currentWebCanon || item.url === opts.currentWebUrl)
+              );
+              const isOpen = Boolean(
+                opts.openWebUrls?.has(item.canonicalUrl) || opts.openWebUrls?.has(item.url)
+              );
+              return makePopoverRowBase({
+                iconClass: "web",
+                iconSvg: ICONS.globe,
+                name: displayWebDocTitle(item),
+                path: item.url,
+                subtitle: subtitleParts.join(" · "),
+                openedAt: item.lastVisitedAt,
+                isCurrent,
+                isOpen,
+                badgeClass: "web",
+                badgeRawClass: `web-provider-badge ${provMeta.badgeClass}`,
+                badgeText: provMeta.shortLabel,
+                selected: idx === selectedIdx,
+                revealTitle: opts.onOpenExternalWebDoc ? "在外部浏览器打开" : undefined,
+                revealIcon: ICONS.externalLink,
+                onReveal: opts.onOpenExternalWebDoc
+                  ? () => opts.onOpenExternalWebDoc?.(item.url)
+                  : undefined,
+                onRemove: () => removeEntry(item.id),
+                onSelect: () => opts.onOpenWebDoc?.(item.url),
+                onFocusOrHover,
+              });
+            })();
+
       listEl.appendChild(row);
       rowEls.push(row);
     });
+  };
+
+  const switchTab = (nextTab: "files" | "folders" | "web"): void => {
+    if (activeTab === nextTab) return;
+    activeTab = nextTab;
+    query = "";
+    searchInput.value = "";
+    selectedIdx = 0;
+    render();
+    if (activeItems().length >= 4) {
+      searchInput.focus();
+    }
   };
 
   searchInput.oninput = () => {
@@ -416,7 +692,13 @@ export function openRecentPopover(anchor: HTMLElement, opts: RecentPopoverOpts):
     busy = true;
     const hadFocus = pop.contains(document.activeElement);
     try {
-      items = [...(await opts.onClear())];
+      if (activeTab === "files") {
+        items = [...(await opts.onClear())];
+      } else if (activeTab === "folders") {
+        folders = [...(await opts.onClearFolders())];
+      } else if (opts.onClearWebHistory) {
+        webDocs = [...(await opts.onClearWebHistory())];
+      }
       if (!pop.isConnected) return;
       query = "";
       searchInput.value = "";
@@ -448,14 +730,20 @@ export function openRecentPopover(anchor: HTMLElement, opts: RecentPopoverOpts):
       if (!target) return;
       e.preventDefault();
       closePopovers();
-      opts.onOpen(target.path);
+      if (activeTab === "files") {
+        opts.onOpen((target as RecentItem).path);
+      } else if (activeTab === "folders") {
+        opts.onOpenFolder((target as RecentFolder).path);
+      } else {
+        opts.onOpenWebDoc?.((target as WebDocItem).url);
+      }
     }
   };
 
   render();
   openPopover(anchor, pop, { gap: 6, tag: "recent", onKey, onClose: opts.onClose });
 
-  if (items.length >= 4) {
+  if (activeItems().length >= 4) {
     searchInput.focus();
   } else if (opts.autoFocus) {
     const target =

@@ -146,6 +146,45 @@ export const ICONS = {
   reveal: svg(
     `<path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h2.8l1.3 1.5h4.9A1.5 1.5 0 0 1 14 6v6a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 12z"/><path d="M6.8 9.2h3.7M8.9 7.4l1.8 1.8-1.8 1.8"/>`
   ),
+  folder: svg(
+    `<path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h2.8l1.3 1.5h4.9A1.5 1.5 0 0 1 14 6v6a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 12z"/>`
+  ),
+  folderOpen: svg(
+    `<path d="M2 12V4.5A1.5 1.5 0 0 1 3.5 3h2.6l1.3 1.5h4.6a1.3 1.3 0 0 1 1.3 1.3V7"/><path d="M2 12.2l1.6-5h10.2a1 1 0 0 1 .96 1.28l-1.15 4a1.3 1.3 0 0 1-1.25.92H3.3A1.3 1.3 0 0 1 2 12.2z"/>`
+  ),
+  refresh: svg(
+    `<path d="M13.5 8a5.5 5.5 0 1 1-1.45-3.73"/><path d="M13.5 2.5v2.8h-2.8"/>`
+  ),
+  sidebarLeft: svg(
+    `<rect x="2" y="2.6" width="12" height="10.8" rx="1.5"/><path d="M6 2.6v10.8"/>`
+  ),
+  sidebarRight: svg(
+    `<rect x="2" y="2.6" width="12" height="10.8" rx="1.5"/><path d="M10 2.6v10.8"/>`
+  ),
+  globe: svg(
+    `<circle cx="8" cy="8" r="5.8"/><ellipse cx="8" cy="8" rx="2.7" ry="5.8"/><path d="M2.5 6.2h11M2.5 9.8h11"/>`
+  ),
+  externalLink: svg(
+    `<path d="M9.5 2.5h4v4M13.5 2.5L7.5 8.5M12.5 9.2v3.3a1 1 0 0 1-1 1H3.5a1 1 0 0 1-1-1V4.5a1 1 0 0 1 1-1h3.3"/>`
+  ),
+  star: svg(
+    `<path d="M8 2.2l1.75 3.55 3.92.57-2.83 2.76.67 3.9L8 11.14l-3.51 1.84.67-3.9-2.83-2.76 3.92-.57L8 2.2z"/>`
+  ),
+  starFilled: svg(
+    `<path d="M8 2.2l1.75 3.55 3.92.57-2.83 2.76.67 3.9L8 11.14l-3.51 1.84.67-3.9-2.83-2.76 3.92-.57L8 2.2z" fill="currentColor"/>`
+  ),
+  tag: svg(
+    `<path d="M2.5 8.2V3.5a1 1 0 0 1 1-1h4.7l5.3 5.3a1 1 0 0 1 0 1.4l-4.3 4.3a1 1 0 0 1-1.4 0L2.5 8.2z"/><circle cx="5.5" cy="5.5" r="0.85" fill="currentColor" stroke="none"/>`
+  ),
+  arrowLeft: svg(`<path d="M12.8 8H3.4M7.2 4.2L3.4 8l3.8 3.8"/>`),
+  arrowRight: svg(`<path d="M3.2 8h9.4M8.8 4.2L12.6 8l-3.8 3.8"/>`),
+  bookmark: svg(
+    `<path d="M4 2.5h8a1 1 0 0 1 1 1v10.3l-5-3.1-5 3.1V3.5a1 1 0 0 1 1-1z"/>`
+  ),
+  pin: svg(
+    `<path d="M9.8 2.4l3.8 3.8-1.3 1.3-.9-.4-2.6 2.6.4 1.8-1.2 1.2-2.2-2.2-2.8 2.8-.7-.7 2.8-2.8-2.2-2.2 1.2-1.2 1.8.4 2.6-2.6-.4-.9 1.3-1.3z"/>`
+  ),
+  stop: svg(`<rect x="4" y="4" width="8" height="8" rx="1.2" fill="currentColor"/>`),
 } as const;
 
 function rootEl(id: string): HTMLElement {
@@ -210,6 +249,35 @@ export function toast(
 /* ---- Modals ---- */
 
 let activeModalClose: (() => void) | null = null;
+let overlayChangeListener: ((open: boolean) => void) | null = null;
+let lastOverlayOpen = false;
+let overlayTransitionDepth = 0;
+
+function isOverlayActive(): boolean {
+  return activeModalClose !== null || popoverCleanup !== null;
+}
+
+function notifyOverlayChange(): void {
+  if (overlayTransitionDepth > 0) return;
+  const open = isOverlayActive();
+  if (open === lastOverlayOpen) return;
+  lastOverlayOpen = open;
+  overlayChangeListener?.(open);
+}
+
+function runOverlayTransition<T>(fn: () => T): T {
+  overlayTransitionDepth++;
+  try {
+    return fn();
+  } finally {
+    overlayTransitionDepth--;
+    notifyOverlayChange();
+  }
+}
+
+export function setOverlayChangeListener(cb: ((open: boolean) => void) | null): void {
+  overlayChangeListener = cb;
+}
 
 export function hasOpenModal(): boolean {
   return activeModalClose !== null;
@@ -217,7 +285,9 @@ export function hasOpenModal(): boolean {
 
 export function closeActiveModal(): boolean {
   if (!activeModalClose) return false;
-  activeModalClose();
+  runOverlayTransition(() => {
+    activeModalClose?.();
+  });
   return true;
 }
 
@@ -226,66 +296,76 @@ export function mountModal(
   opts: {
     ariaLabel: string;
     onKey?: (e: KeyboardEvent) => void;
+    onEscape?: () => boolean;
     onClose?: () => void;
   }
 ): { close: () => void } {
-  activeModalClose?.();
-  const root = rootEl("modal-root");
-  const prevFocus =
-    document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  return runOverlayTransition(() => {
+    activeModalClose?.();
+    const root = rootEl("modal-root");
+    const prevFocus =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
 
-  const backdrop = document.createElement("div");
-  backdrop.className = "modal-backdrop";
-  backdrop.setAttribute("role", "presentation");
+    const backdrop = document.createElement("div");
+    backdrop.className = "modal-backdrop";
+    backdrop.setAttribute("role", "presentation");
 
-  card.setAttribute("role", "dialog");
-  card.setAttribute("aria-modal", "true");
-  card.setAttribute("aria-label", opts.ariaLabel);
+    card.setAttribute("role", "dialog");
+    card.setAttribute("aria-modal", "true");
+    card.setAttribute("aria-label", opts.ariaLabel);
 
-  backdrop.appendChild(card);
-  root.appendChild(backdrop);
+    backdrop.appendChild(card);
+    root.appendChild(backdrop);
 
-  let closed = false;
-  const close = (): void => {
-    if (closed) return;
-    closed = true;
-    window.removeEventListener("keydown", onKey, true);
-    backdrop.remove();
-    if (activeModalClose === close) activeModalClose = null;
-    if (prevFocus?.isConnected) prevFocus.focus();
-    opts.onClose?.();
-  };
-  activeModalClose = close;
+    let closed = false;
+    const close = (): void => {
+      if (closed) return;
+      closed = true;
+      runOverlayTransition(() => {
+        window.removeEventListener("keydown", onKey, true);
+        backdrop.remove();
+        if (activeModalClose === close) activeModalClose = null;
+        if (prevFocus?.isConnected) prevFocus.focus();
+        opts.onClose?.();
+      });
+    };
+    activeModalClose = close;
 
-  const onKey = (e: KeyboardEvent): void => {
-    if (e.key === "Escape") {
-      e.preventDefault();
-      e.stopImmediatePropagation();
-      close();
-      return;
-    }
-    trapFocus(card, e);
-    opts.onKey?.(e);
-  };
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === "Escape") {
+        if (opts.onEscape?.()) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          return;
+        }
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        close();
+        return;
+      }
+      trapFocus(card, e);
+      opts.onKey?.(e);
+    };
 
-  window.addEventListener("keydown", onKey, true);
+    window.addEventListener("keydown", onKey, true);
 
-  let downOnBackdrop = false;
-  backdrop.onmousedown = (e) => {
-    downOnBackdrop = e.target === backdrop;
-  };
-  backdrop.onclick = (e) => {
-    if (downOnBackdrop && e.target === backdrop) close();
-  };
+    let downOnBackdrop = false;
+    backdrop.onmousedown = (e) => {
+      downOnBackdrop = e.target === backdrop;
+    };
+    backdrop.onclick = (e) => {
+      if (downOnBackdrop && e.target === backdrop) close();
+    };
 
-  return { close };
+    return { close };
+  });
 }
 
 function trapFocus(card: HTMLElement, e: KeyboardEvent): void {
   if (e.key !== "Tab") return;
   const focusables = Array.from(
     card.querySelectorAll<HTMLElement>(
-      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])'
+      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
     )
   );
   if (focusables.length === 0) return;
@@ -309,99 +389,103 @@ export function confirmDialog(opts: {
   danger?: boolean;
   altLabel?: string;
 }): Promise<"confirm" | "alt" | "cancel"> {
-  activeModalClose?.();
-  const root = rootEl("modal-root");
-  const prevFocus =
-    document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  return runOverlayTransition(() => {
+    activeModalClose?.();
+    const root = rootEl("modal-root");
+    const prevFocus =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
 
-  return new Promise((resolve) => {
-    const backdrop = document.createElement("div");
-    backdrop.className = "modal-backdrop";
-    backdrop.setAttribute("role", "presentation");
+    return new Promise((resolve) => {
+      const backdrop = document.createElement("div");
+      backdrop.className = "modal-backdrop";
+      backdrop.setAttribute("role", "presentation");
 
-    const card = document.createElement("div");
-    card.className = "modal-card";
-    card.setAttribute("role", "dialog");
-    card.setAttribute("aria-modal", "true");
-    const titleId = "goffice-modal-title";
-    card.setAttribute("aria-labelledby", titleId);
+      const card = document.createElement("div");
+      card.className = "modal-card";
+      card.setAttribute("role", "dialog");
+      card.setAttribute("aria-modal", "true");
+      const titleId = "goffice-modal-title";
+      card.setAttribute("aria-labelledby", titleId);
 
-    const title = document.createElement("h3");
-    title.className = "modal-title";
-    title.id = titleId;
-    title.textContent = opts.title;
+      const title = document.createElement("h3");
+      title.className = "modal-title";
+      title.id = titleId;
+      title.textContent = opts.title;
 
-    const msg = document.createElement("p");
-    msg.className = "modal-msg";
-    msg.textContent = opts.message;
+      const msg = document.createElement("p");
+      msg.className = "modal-msg";
+      msg.textContent = opts.message;
 
-    const actions = document.createElement("div");
-    actions.className = "modal-actions";
+      const actions = document.createElement("div");
+      actions.className = "modal-actions";
 
-    const cancelBtn = document.createElement("button");
-    cancelBtn.type = "button";
-    cancelBtn.className = "modal-btn";
-    cancelBtn.textContent = opts.cancelLabel ?? "取消";
+      const cancelBtn = document.createElement("button");
+      cancelBtn.type = "button";
+      cancelBtn.className = "modal-btn";
+      cancelBtn.textContent = opts.cancelLabel ?? "取消";
 
-    const confirmBtn = document.createElement("button");
-    confirmBtn.type = "button";
-    confirmBtn.className = `modal-btn primary${opts.danger ? " danger" : ""}`;
-    confirmBtn.textContent = opts.confirmLabel;
+      const confirmBtn = document.createElement("button");
+      confirmBtn.type = "button";
+      confirmBtn.className = `modal-btn primary${opts.danger ? " danger" : ""}`;
+      confirmBtn.textContent = opts.confirmLabel;
 
-    let altBtn: HTMLButtonElement | null = null;
-    if (opts.altLabel) {
-      altBtn = document.createElement("button");
-      altBtn.type = "button";
-      altBtn.className = "modal-btn modal-btn-alt";
-      altBtn.textContent = opts.altLabel;
-      actions.append(altBtn, cancelBtn, confirmBtn);
-    } else {
-      actions.append(cancelBtn, confirmBtn);
-    }
-
-    card.append(title, msg, actions);
-    backdrop.appendChild(card);
-    root.appendChild(backdrop);
-
-    let done = false;
-    const finish = (result: "confirm" | "alt" | "cancel"): void => {
-      if (done) return;
-      done = true;
-      window.removeEventListener("keydown", onKey, true);
-      backdrop.remove();
-      if (activeModalClose === cancelNow) activeModalClose = null;
-      if (result === "cancel" && prevFocus?.isConnected) prevFocus.focus();
-      resolve(result);
-    };
-
-    const cancelNow = (): void => finish("cancel");
-    activeModalClose = cancelNow;
-
-    const onKey = (e: KeyboardEvent): void => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        finish("cancel");
-        return;
+      let altBtn: HTMLButtonElement | null = null;
+      if (opts.altLabel) {
+        altBtn = document.createElement("button");
+        altBtn.type = "button";
+        altBtn.className = "modal-btn modal-btn-alt";
+        altBtn.textContent = opts.altLabel;
+        actions.append(altBtn, cancelBtn, confirmBtn);
+      } else {
+        actions.append(cancelBtn, confirmBtn);
       }
-      trapFocus(card, e);
-    };
 
-    window.addEventListener("keydown", onKey, true);
+      card.append(title, msg, actions);
+      backdrop.appendChild(card);
+      root.appendChild(backdrop);
 
-    let downOnBackdrop = false;
-    backdrop.onmousedown = (e) => {
-      downOnBackdrop = e.target === backdrop;
-    };
-    backdrop.onclick = (e) => {
-      if (downOnBackdrop && e.target === backdrop) finish("cancel");
-    };
+      let done = false;
+      const finish = (result: "confirm" | "alt" | "cancel"): void => {
+        if (done) return;
+        done = true;
+        runOverlayTransition(() => {
+          window.removeEventListener("keydown", onKey, true);
+          backdrop.remove();
+          if (activeModalClose === cancelNow) activeModalClose = null;
+          if (result === "cancel" && prevFocus?.isConnected) prevFocus.focus();
+          resolve(result);
+        });
+      };
 
-    cancelBtn.onclick = () => finish("cancel");
-    confirmBtn.onclick = () => finish("confirm");
-    if (altBtn) altBtn.onclick = () => finish("alt");
+      const cancelNow = (): void => finish("cancel");
+      activeModalClose = cancelNow;
 
-    confirmBtn.focus();
+      const onKey = (e: KeyboardEvent): void => {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          finish("cancel");
+          return;
+        }
+        trapFocus(card, e);
+      };
+
+      window.addEventListener("keydown", onKey, true);
+
+      let downOnBackdrop = false;
+      backdrop.onmousedown = (e) => {
+        downOnBackdrop = e.target === backdrop;
+      };
+      backdrop.onclick = (e) => {
+        if (downOnBackdrop && e.target === backdrop) finish("cancel");
+      };
+
+      cancelBtn.onclick = () => finish("cancel");
+      confirmBtn.onclick = () => finish("confirm");
+      if (altBtn) altBtn.onclick = () => finish("alt");
+
+      confirmBtn.focus();
+    });
   });
 }
 
@@ -409,135 +493,139 @@ export function promptLinkDialog(initial?: {
   text?: string;
   url?: string;
 }): Promise<{ text: string; url: string } | null> {
-  activeModalClose?.();
-  const root = rootEl("modal-root");
-  const prevFocus =
-    document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  return runOverlayTransition(() => {
+    activeModalClose?.();
+    const root = rootEl("modal-root");
+    const prevFocus =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
 
-  return new Promise((resolve) => {
-    const backdrop = document.createElement("div");
-    backdrop.className = "modal-backdrop";
-    backdrop.setAttribute("role", "presentation");
+    return new Promise((resolve) => {
+      const backdrop = document.createElement("div");
+      backdrop.className = "modal-backdrop";
+      backdrop.setAttribute("role", "presentation");
 
-    const card = document.createElement("div");
-    card.className = "modal-card";
-    card.setAttribute("role", "dialog");
-    card.setAttribute("aria-modal", "true");
-    const titleId = "goffice-link-modal-title";
-    card.setAttribute("aria-labelledby", titleId);
+      const card = document.createElement("div");
+      card.className = "modal-card";
+      card.setAttribute("role", "dialog");
+      card.setAttribute("aria-modal", "true");
+      const titleId = "goffice-link-modal-title";
+      card.setAttribute("aria-labelledby", titleId);
 
-    const title = document.createElement("h3");
-    title.className = "modal-title";
-    title.id = titleId;
-    title.textContent = "插入链接";
+      const title = document.createElement("h3");
+      title.className = "modal-title";
+      title.id = titleId;
+      title.textContent = "插入链接";
 
-    const textField = document.createElement("div");
-    textField.className = "modal-field";
-    const textLabel = document.createElement("label");
-    textLabel.className = "modal-label";
-    textLabel.htmlFor = "goffice-link-text";
-    textLabel.textContent = "显示文本";
-    const textInput = document.createElement("input");
-    textInput.className = "modal-input";
-    textInput.id = "goffice-link-text";
-    textInput.type = "text";
-    textInput.placeholder = "可选，留空则使用链接地址";
-    textInput.autocomplete = "off";
-    textInput.spellcheck = false;
-    textInput.value = initial?.text ?? "";
-    textField.append(textLabel, textInput);
+      const textField = document.createElement("div");
+      textField.className = "modal-field";
+      const textLabel = document.createElement("label");
+      textLabel.className = "modal-label";
+      textLabel.htmlFor = "goffice-link-text";
+      textLabel.textContent = "显示文本";
+      const textInput = document.createElement("input");
+      textInput.className = "modal-input";
+      textInput.id = "goffice-link-text";
+      textInput.type = "text";
+      textInput.placeholder = "可选，留空则使用链接地址";
+      textInput.autocomplete = "off";
+      textInput.spellcheck = false;
+      textInput.value = initial?.text ?? "";
+      textField.append(textLabel, textInput);
 
-    const urlField = document.createElement("div");
-    urlField.className = "modal-field";
-    const urlLabel = document.createElement("label");
-    urlLabel.className = "modal-label";
-    urlLabel.htmlFor = "goffice-link-url";
-    urlLabel.textContent = "链接地址";
-    const urlInput = document.createElement("input");
-    urlInput.className = "modal-input";
-    urlInput.id = "goffice-link-url";
-    urlInput.type = "text";
-    urlInput.placeholder = "https://example.com";
-    urlInput.autocomplete = "off";
-    urlInput.spellcheck = false;
-    urlInput.value = initial?.url || "https://";
-    urlField.append(urlLabel, urlInput);
+      const urlField = document.createElement("div");
+      urlField.className = "modal-field";
+      const urlLabel = document.createElement("label");
+      urlLabel.className = "modal-label";
+      urlLabel.htmlFor = "goffice-link-url";
+      urlLabel.textContent = "链接地址";
+      const urlInput = document.createElement("input");
+      urlInput.className = "modal-input";
+      urlInput.id = "goffice-link-url";
+      urlInput.type = "text";
+      urlInput.placeholder = "https://example.com";
+      urlInput.autocomplete = "off";
+      urlInput.spellcheck = false;
+      urlInput.value = initial?.url || "https://";
+      urlField.append(urlLabel, urlInput);
 
-    const actions = document.createElement("div");
-    actions.className = "modal-actions";
+      const actions = document.createElement("div");
+      actions.className = "modal-actions";
 
-    const cancelBtn = document.createElement("button");
-    cancelBtn.type = "button";
-    cancelBtn.className = "modal-btn";
-    cancelBtn.textContent = "取消";
+      const cancelBtn = document.createElement("button");
+      cancelBtn.type = "button";
+      cancelBtn.className = "modal-btn";
+      cancelBtn.textContent = "取消";
 
-    const confirmBtn = document.createElement("button");
-    confirmBtn.type = "button";
-    confirmBtn.className = "modal-btn primary";
-    confirmBtn.textContent = "确定";
+      const confirmBtn = document.createElement("button");
+      confirmBtn.type = "button";
+      confirmBtn.className = "modal-btn primary";
+      confirmBtn.textContent = "确定";
 
-    actions.append(cancelBtn, confirmBtn);
-    card.append(title, textField, urlField, actions);
-    backdrop.appendChild(card);
-    root.appendChild(backdrop);
+      actions.append(cancelBtn, confirmBtn);
+      card.append(title, textField, urlField, actions);
+      backdrop.appendChild(card);
+      root.appendChild(backdrop);
 
-    let done = false;
-    const finish = (result: { text: string; url: string } | null): void => {
-      if (done) return;
-      done = true;
-      window.removeEventListener("keydown", onKey, true);
-      backdrop.remove();
-      if (activeModalClose === cancelNow) activeModalClose = null;
-      if (result === null && prevFocus?.isConnected) prevFocus.focus();
-      resolve(result);
-    };
+      let done = false;
+      const finish = (result: { text: string; url: string } | null): void => {
+        if (done) return;
+        done = true;
+        runOverlayTransition(() => {
+          window.removeEventListener("keydown", onKey, true);
+          backdrop.remove();
+          if (activeModalClose === cancelNow) activeModalClose = null;
+          if (result === null && prevFocus?.isConnected) prevFocus.focus();
+          resolve(result);
+        });
+      };
 
-    const cancelNow = (): void => finish(null);
-    activeModalClose = cancelNow;
+      const cancelNow = (): void => finish(null);
+      activeModalClose = cancelNow;
 
-    const submit = (): void => {
-      const text = textInput.value.trim();
-      const url = urlInput.value.trim();
-      finish(url ? { text, url } : null);
-    };
+      const submit = (): void => {
+        const text = textInput.value.trim();
+        const url = urlInput.value.trim();
+        finish(url ? { text, url } : null);
+      };
 
-    const onKey = (e: KeyboardEvent): void => {
-      if (e.isComposing || e.keyCode === 229) return;
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        finish(null);
-        return;
+      const onKey = (e: KeyboardEvent): void => {
+        if (e.isComposing || e.keyCode === 229) return;
+        if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          finish(null);
+          return;
+        }
+        if (e.key === "Enter") {
+          if (document.activeElement === cancelBtn) return;
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          submit();
+          return;
+        }
+        trapFocus(card, e);
+      };
+
+      window.addEventListener("keydown", onKey, true);
+
+      let downOnBackdrop = false;
+      backdrop.onmousedown = (e) => {
+        downOnBackdrop = e.target === backdrop;
+      };
+      backdrop.onclick = (e) => {
+        if (downOnBackdrop && e.target === backdrop) finish(null);
+      };
+
+      cancelBtn.onclick = () => finish(null);
+      confirmBtn.onclick = submit;
+
+      if (initial?.text) {
+        urlInput.focus();
+        urlInput.select();
+      } else {
+        textInput.focus();
       }
-      if (e.key === "Enter") {
-        if (document.activeElement === cancelBtn) return;
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        submit();
-        return;
-      }
-      trapFocus(card, e);
-    };
-
-    window.addEventListener("keydown", onKey, true);
-
-    let downOnBackdrop = false;
-    backdrop.onmousedown = (e) => {
-      downOnBackdrop = e.target === backdrop;
-    };
-    backdrop.onclick = (e) => {
-      if (downOnBackdrop && e.target === backdrop) finish(null);
-    };
-
-    cancelBtn.onclick = () => finish(null);
-    confirmBtn.onclick = submit;
-
-    if (initial?.text) {
-      urlInput.focus();
-      urlInput.select();
-    } else {
-      textInput.focus();
-    }
+    });
   });
 }
 
@@ -548,6 +636,10 @@ interface ShortcutEntry {
 
 const GENERAL_SHORTCUTS: ShortcutEntry[] = [
   { keys: ["⌘O"], label: "打开" },
+  { keys: ["⌥⌘O"], label: "打开文件夹" },
+  { keys: ["⌘L"], label: "打开网页" },
+  { keys: ["⇧⌘L"], label: "网页侧边栏" },
+  { keys: ["⇧⌘H"], label: "网页浏览历史" },
   { keys: ["⇧⌘O"], label: "历史打开文件" },
   { keys: ["⌘S"], label: "保存" },
   { keys: ["⇧⌘S"], label: "另存为" },
@@ -559,6 +651,7 @@ const GENERAL_SHORTCUTS: ShortcutEntry[] = [
   { keys: ["⌘W"], label: "关闭标签页 / 窗口" },
   { keys: ["⇧⌘W"], label: "关闭窗口" },
   { keys: ["⇧⌘[", "⇧⌘]"], label: "切换标签页" },
+  { keys: ["⌘\\"], label: "切换文件侧边栏" },
   { keys: ["拖拽标签"], label: "排序 / 拖入分屏" },
   { keys: ["⌘F"], label: "查找" },
   { keys: ["⌥⌘F"], label: "查找替换" },
@@ -622,80 +715,84 @@ function renderShortcutCol(heading: string, entries: ShortcutEntry[]): HTMLEleme
 }
 
 export function showShortcutsModal(): void {
-  activeModalClose?.();
-  const root = rootEl("modal-root");
-  const prevFocus =
-    document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  runOverlayTransition(() => {
+    activeModalClose?.();
+    const root = rootEl("modal-root");
+    const prevFocus =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
 
-  const backdrop = document.createElement("div");
-  backdrop.className = "modal-backdrop";
-  backdrop.setAttribute("role", "presentation");
+    const backdrop = document.createElement("div");
+    backdrop.className = "modal-backdrop";
+    backdrop.setAttribute("role", "presentation");
 
-  const card = document.createElement("div");
-  card.className = "modal-card shortcuts-modal";
-  card.setAttribute("role", "dialog");
-  card.setAttribute("aria-modal", "true");
-  card.setAttribute("aria-labelledby", "shortcuts-modal-title");
+    const card = document.createElement("div");
+    card.className = "modal-card shortcuts-modal";
+    card.setAttribute("role", "dialog");
+    card.setAttribute("aria-modal", "true");
+    card.setAttribute("aria-labelledby", "shortcuts-modal-title");
 
-  const head = document.createElement("div");
-  head.className = "modal-head";
+    const head = document.createElement("div");
+    head.className = "modal-head";
 
-  const title = document.createElement("h3");
-  title.className = "modal-title";
-  title.id = "shortcuts-modal-title";
-  title.textContent = "键盘快捷键";
+    const title = document.createElement("h3");
+    title.className = "modal-title";
+    title.id = "shortcuts-modal-title";
+    title.textContent = "键盘快捷键";
 
-  const closeBtn = document.createElement("button");
-  closeBtn.type = "button";
-  closeBtn.className = "modal-close";
-  closeBtn.setAttribute("aria-label", "关闭");
-  closeBtn.innerHTML = ICONS.close;
-  head.append(title, closeBtn);
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "modal-close";
+    closeBtn.setAttribute("aria-label", "关闭");
+    closeBtn.innerHTML = ICONS.close;
+    head.append(title, closeBtn);
 
-  const grid = document.createElement("div");
-  grid.className = "shortcuts-grid";
-  grid.append(
-    renderShortcutCol("通用", GENERAL_SHORTCUTS),
-    renderShortcutCol("表格与文档", EDITOR_SHORTCUTS)
-  );
+    const grid = document.createElement("div");
+    grid.className = "shortcuts-grid";
+    grid.append(
+      renderShortcutCol("通用", GENERAL_SHORTCUTS),
+      renderShortcutCol("表格与文档", EDITOR_SHORTCUTS)
+    );
 
-  card.append(head, grid);
-  backdrop.appendChild(card);
-  root.appendChild(backdrop);
+    card.append(head, grid);
+    backdrop.appendChild(card);
+    root.appendChild(backdrop);
 
-  let closed = false;
-  const close = (): void => {
-    if (closed) return;
-    closed = true;
-    window.removeEventListener("keydown", onKey, true);
-    backdrop.remove();
-    if (activeModalClose === close) activeModalClose = null;
-    if (prevFocus?.isConnected) prevFocus.focus();
-  };
-  activeModalClose = close;
+    let closed = false;
+    const close = (): void => {
+      if (closed) return;
+      closed = true;
+      runOverlayTransition(() => {
+        window.removeEventListener("keydown", onKey, true);
+        backdrop.remove();
+        if (activeModalClose === close) activeModalClose = null;
+        if (prevFocus?.isConnected) prevFocus.focus();
+      });
+    };
+    activeModalClose = close;
 
-  const onKey = (e: KeyboardEvent): void => {
-    if (e.key === "Escape") {
-      e.preventDefault();
-      e.stopImmediatePropagation();
-      close();
-      return;
-    }
-    trapFocus(card, e);
-  };
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        close();
+        return;
+      }
+      trapFocus(card, e);
+    };
 
-  window.addEventListener("keydown", onKey, true);
-  closeBtn.onclick = close;
+    window.addEventListener("keydown", onKey, true);
+    closeBtn.onclick = close;
 
-  let downOnBackdrop = false;
-  backdrop.onmousedown = (e) => {
-    downOnBackdrop = e.target === backdrop;
-  };
-  backdrop.onclick = (e) => {
-    if (downOnBackdrop && e.target === backdrop) close();
-  };
+    let downOnBackdrop = false;
+    backdrop.onmousedown = (e) => {
+      downOnBackdrop = e.target === backdrop;
+    };
+    backdrop.onclick = (e) => {
+      if (downOnBackdrop && e.target === backdrop) close();
+    };
 
-  closeBtn.focus();
+    closeBtn.focus();
+  });
 }
 
 /* ---- Popovers (Color Picker + Context Menu) ---- */
@@ -713,17 +810,19 @@ export function getActivePopoverTag(): string | null {
 }
 
 export function closePopovers(): void {
-  if (popoverCleanup) {
-    const fn = popoverCleanup;
-    popoverCleanup = null;
-    fn();
-  }
-  const root = document.getElementById("popover-root");
-  if (root) root.innerHTML = "";
-  const onClose = activePopoverOnClose;
-  activePopoverOnClose = null;
-  activePopoverTag = null;
-  onClose?.();
+  runOverlayTransition(() => {
+    if (popoverCleanup) {
+      const fn = popoverCleanup;
+      popoverCleanup = null;
+      fn();
+    }
+    const root = document.getElementById("popover-root");
+    if (root) root.innerHTML = "";
+    const onClose = activePopoverOnClose;
+    activePopoverOnClose = null;
+    activePopoverTag = null;
+    onClose?.();
+  });
 }
 
 interface AnchorRect {
@@ -740,77 +839,79 @@ function mountPopover(
   onKeyExtra?: (e: KeyboardEvent) => void,
   opts?: { trigger?: HTMLElement; tag?: string; onClose?: () => void }
 ): void {
-  activePopoverTag = opts?.tag ?? null;
-  activePopoverOnClose = opts?.onClose ?? null;
+  runOverlayTransition(() => {
+    activePopoverTag = opts?.tag ?? null;
+    activePopoverOnClose = opts?.onClose ?? null;
 
-  const root = rootEl("popover-root");
-  pop.style.position = "fixed";
-  pop.style.left = "0px";
-  pop.style.top = "0px";
-  root.appendChild(pop);
-  pop.addEventListener("mousedown", (e) => {
-    e.stopPropagation();
-    const t = e.target;
-    if (
-      !(
-        t instanceof HTMLInputElement ||
-        t instanceof HTMLTextAreaElement ||
-        t instanceof HTMLSelectElement
-      )
-    ) {
-      e.preventDefault();
+    const root = rootEl("popover-root");
+    pop.style.position = "fixed";
+    pop.style.left = "0px";
+    pop.style.top = "0px";
+    root.appendChild(pop);
+    pop.addEventListener("mousedown", (e) => {
+      e.stopPropagation();
+      const t = e.target;
+      if (
+        !(
+          t instanceof HTMLInputElement ||
+          t instanceof HTMLTextAreaElement ||
+          t instanceof HTMLSelectElement
+        )
+      ) {
+        e.preventDefault();
+      }
+    });
+
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const pad = 8;
+    const pw = pop.offsetWidth || 220;
+    const ph = pop.offsetHeight || 180;
+
+    let left = anchor.left;
+    let top = anchor.bottom + gap;
+    if (top + ph > vh - pad && anchor.top - gap - ph >= pad) {
+      top = anchor.top - gap - ph;
     }
-  });
+    left = Math.max(pad, Math.min(left, Math.max(pad, vw - pw - pad)));
+    top = Math.max(pad, Math.min(top, Math.max(pad, vh - ph - pad)));
+    pop.style.left = `${Math.round(left)}px`;
+    pop.style.top = `${Math.round(top)}px`;
 
-  const vw = window.innerWidth;
-  const vh = window.innerHeight;
-  const pad = 8;
-  const pw = pop.offsetWidth || 220;
-  const ph = pop.offsetHeight || 180;
-
-  let left = anchor.left;
-  let top = anchor.bottom + gap;
-  if (top + ph > vh - pad && anchor.top - gap - ph >= pad) {
-    top = anchor.top - gap - ph;
-  }
-  left = Math.max(pad, Math.min(left, Math.max(pad, vw - pw - pad)));
-  top = Math.max(pad, Math.min(top, Math.max(pad, vh - ph - pad)));
-  pop.style.left = `${Math.round(left)}px`;
-  pop.style.top = `${Math.round(top)}px`;
-
-  const onOutside = (e: MouseEvent): void => {
-    if (
-      e.target instanceof Node &&
-      (pop.contains(e.target) || opts?.trigger?.contains(e.target))
-    ) {
-      return;
-    }
-    closePopovers();
-  };
-  const onKey = (e: KeyboardEvent): void => {
-    if (e.key === "Escape") {
-      e.preventDefault();
-      e.stopImmediatePropagation();
+    const onOutside = (e: MouseEvent): void => {
+      if (
+        e.target instanceof Node &&
+        (pop.contains(e.target) || opts?.trigger?.contains(e.target))
+      ) {
+        return;
+      }
       closePopovers();
-      return;
-    }
-    onKeyExtra?.(e);
-  };
-  const onResize = (): void => closePopovers();
+    };
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        closePopovers();
+        return;
+      }
+      onKeyExtra?.(e);
+    };
+    const onResize = (): void => closePopovers();
 
-  // Defer mousedown registration past the originating click/contextmenu event
-  const armTimer = window.setTimeout(() => {
-    document.addEventListener("mousedown", onOutside, true);
-  }, 0);
-  window.addEventListener("keydown", onKey, true);
-  window.addEventListener("resize", onResize);
+    // Defer mousedown registration past the originating click/contextmenu event
+    const armTimer = window.setTimeout(() => {
+      document.addEventListener("mousedown", onOutside, true);
+    }, 0);
+    window.addEventListener("keydown", onKey, true);
+    window.addEventListener("resize", onResize);
 
-  popoverCleanup = () => {
-    clearTimeout(armTimer);
-    document.removeEventListener("mousedown", onOutside, true);
-    window.removeEventListener("keydown", onKey, true);
-    window.removeEventListener("resize", onResize);
-  };
+    popoverCleanup = () => {
+      clearTimeout(armTimer);
+      document.removeEventListener("mousedown", onOutside, true);
+      window.removeEventListener("keydown", onKey, true);
+      window.removeEventListener("resize", onResize);
+    };
+  });
 }
 
 export function openPopover(
@@ -823,15 +924,17 @@ export function openPopover(
     onClose?: () => void;
   }
 ): void {
-  closePopovers();
-  const r = anchor.getBoundingClientRect();
-  mountPopover(
-    pop,
-    { left: r.left, top: r.top, right: r.right, bottom: r.bottom },
-    opts?.gap ?? 6,
-    opts?.onKey,
-    { trigger: anchor, tag: opts?.tag, onClose: opts?.onClose }
-  );
+  runOverlayTransition(() => {
+    closePopovers();
+    const r = anchor.getBoundingClientRect();
+    mountPopover(
+      pop,
+      { left: r.left, top: r.top, right: r.right, bottom: r.bottom },
+      opts?.gap ?? 6,
+      opts?.onKey,
+      { trigger: anchor, tag: opts?.tag, onClose: opts?.onClose }
+    );
+  });
 }
 
 // 4x8 Office palette: grayscale, soft tints, vivid accents, deep shades
@@ -866,9 +969,10 @@ export function openColorPicker(
     onPick: (hex: string | undefined) => void;
   }
 ): void {
-  closePopovers();
+  runOverlayTransition(() => {
+    closePopovers();
 
-  const pop = document.createElement("div");
+    const pop = document.createElement("div");
   pop.className = "popover color-popover";
   pop.setAttribute("role", "dialog");
   pop.setAttribute("aria-label", opts.mode === "fg" ? "字体颜色" : "填充颜色");
@@ -934,6 +1038,7 @@ export function openColorPicker(
 
   const r = anchor.getBoundingClientRect();
   mountPopover(pop, { left: r.left, top: r.top, right: r.right, bottom: r.bottom }, 6);
+  });
 }
 
 export type MenuItem =
@@ -953,9 +1058,10 @@ export function openMenu(
   items: MenuItem[],
   opts?: { trigger?: HTMLElement; tag?: string; onClose?: () => void }
 ): void {
-  closePopovers();
+  runOverlayTransition(() => {
+    closePopovers();
 
-  const pop = document.createElement("div");
+    const pop = document.createElement("div");
   pop.className = "popover ctx-menu";
   pop.setAttribute("role", "menu");
 
@@ -1048,4 +1154,5 @@ export function openMenu(
       opts
     );
   }
+  });
 }

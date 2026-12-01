@@ -9,7 +9,11 @@ import {
   undo,
   undoDepth,
 } from "@codemirror/commands";
+import { go } from "@codemirror/lang-go";
+import { java } from "@codemirror/lang-java";
+import { javascript } from "@codemirror/lang-javascript";
 import { json } from "@codemirror/lang-json";
+import { rust } from "@codemirror/lang-rust";
 import { sql } from "@codemirror/lang-sql";
 import { xml } from "@codemirror/lang-xml";
 import { yaml } from "@codemirror/lang-yaml";
@@ -350,6 +354,20 @@ function languageExtensionFor(lang: TextLang): Extension {
       return [xml(), ...baseIndent];
     case "sql":
       return [sql(), ...baseIndent];
+    case "java":
+      return [java(), ...baseIndent];
+    case "go":
+      return [go(), indentUnit.of("\t"), EditorState.tabSize.of(4)];
+    case "rust":
+      return [rust(), ...baseIndent];
+    case "typescript":
+      return [javascript({ typescript: true }), ...baseIndent];
+    case "tsx":
+      return [javascript({ typescript: true, jsx: true }), ...baseIndent];
+    case "javascript":
+      return [javascript(), ...baseIndent];
+    case "jsx":
+      return [javascript({ jsx: true }), ...baseIndent];
     case "txt":
       return baseIndent;
   }

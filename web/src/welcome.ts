@@ -1,17 +1,33 @@
-import type { RecentItem } from "./api";
+import type { RecentFolder, RecentItem, WebDocGroup, WebDocItem } from "./api";
 import { DOC_FORMATS, HERO_FORMAT_ORDER, getDocFormat } from "./docFormats";
-import { badgeKind, formatDir, formatRelativeTime } from "./recent";
+import { badgeKind, formatDir, formatRelativeTime, iconForBadgeKind } from "./recent";
 import { ICONS, openMenu, type MenuItem } from "./ui";
+import { WEB_PROVIDERS, displayWebDocTitle, formatWebUrlHost } from "./webDocs";
 
 export interface WelcomeOpts {
   recent: RecentItem[];
+  recentFolders: RecentFolder[];
+  webDocs?: WebDocItem[];
+  webGroups?: WebDocGroup[];
   onOpen: () => void;
+  onOpenFolder: () => void;
   onNew: () => void;
+  onOpenWebUrl?: () => void;
+  onOpenWebSidebar?: () => void;
   onOpenRecent: (path: string) => void;
+  onOpenRecentFolder: (path: string) => void;
+  onOpenWebDoc?: (url: string) => void;
+  onEditWebDoc?: (item: WebDocItem) => void;
   onRevealRecent?: (path: string) => void;
+  onRevealRecentFolder?: (path: string) => void;
+  onOpenExternalWebDoc?: (url: string) => void;
   onCopyRecentPath?: (path: string) => void;
   onRemoveRecent: (path: string) => void;
+  onRemoveRecentFolder: (path: string) => void;
+  onRemoveWebDoc?: (id: string) => void;
   onClearRecent: () => void;
+  onClearRecentFolders: () => void;
+  onClearWebHistory?: () => void;
 }
 
 const PAGEY_ASCII_LINES = [
@@ -109,7 +125,7 @@ function makeEl<K extends keyof HTMLElementTagNameMap>(
 }
 
 function makeActionCard(
-  iconClass: "open" | "new",
+  iconClass: "open" | "folder" | "new" | "web",
   iconSvg: string,
   title: string,
   shortcut: string,
@@ -165,48 +181,57 @@ function buildDropZone(): HTMLElement {
   return emptyDrop;
 }
 
-function buildRecentRow(item: RecentItem, opts: WelcomeOpts): HTMLElement {
-  const kind = badgeKind(item.kind, item.name);
+let activeWelcomeRecentTab: "files" | "folders" | "web" | null = null;
 
+function buildWelcomeRecentRowBase(cfg: {
+  iconClass: string;
+  iconSvg: string;
+  name: string;
+  path: string;
+  openedAt: number;
+  badgeClass: string;
+  badgeText: string;
+  openLabel: string;
+  openIcon: string;
+  revealLabel: string;
+  copyLabel: string;
+  onOpen: () => void;
+  onReveal?: () => void;
+  onCopyPath?: () => void;
+  onRemove: () => void;
+}): HTMLElement {
   const row = makeEl("div", "w-recent-item");
   row.setAttribute("role", "button");
   row.tabIndex = 0;
 
-  const fileIcon = makeEl("span", `w-file-icon ${kind}`);
-  fileIcon.innerHTML =
-    kind === "md"
-      ? ICONS.md
-      : kind === "docx"
-        ? ICONS.doc
-        : kind === "xlsx" || kind === "csv"
-          ? ICONS.sheet
-          : ICONS.codeFile;
+  const iconEl = makeEl("span", `w-file-icon ${cfg.iconClass}`);
+  iconEl.innerHTML = cfg.iconSvg;
 
   const info = makeEl("div", "w-recent-info");
 
   const nameRow = makeEl("div", "w-recent-name-row");
-  const nameEl = makeEl("span", "w-recent-name", item.name);
-  const badge = makeEl("span", `w-badge ${kind}`, kind.toUpperCase());
+  const nameEl = makeEl("span", "w-recent-name", cfg.name);
+  const badge = makeEl("span", `w-badge ${cfg.badgeClass}`, cfg.badgeText);
   nameRow.append(nameEl, badge);
 
-  const pathEl = makeEl("div", "w-recent-path", formatDir(item.path));
-  pathEl.title = item.path;
+  const pathEl = makeEl("div", "w-recent-path", formatDir(cfg.path));
+  pathEl.title = cfg.path;
 
   info.append(nameRow, pathEl);
 
   const trailing = makeEl("div", "w-recent-trailing");
-  const timeEl = makeEl("span", "w-recent-time", formatRelativeTime(item.openedAt));
+  const timeEl = makeEl("span", "w-recent-time", formatRelativeTime(cfg.openedAt));
   const actionsEl = makeEl("div", "w-recent-actions");
 
-  if (opts.onRevealRecent) {
+  if (cfg.onReveal) {
     const revealBtn = makeEl("button", "w-recent-reveal");
     revealBtn.type = "button";
-    revealBtn.title = "打开文件所在位置";
-    revealBtn.setAttribute("aria-label", "打开文件所在位置");
+    revealBtn.title = cfg.revealLabel;
+    revealBtn.setAttribute("aria-label", cfg.revealLabel);
     revealBtn.innerHTML = ICONS.reveal;
     revealBtn.onclick = (e) => {
       e.stopPropagation();
-      opts.onRevealRecent?.(item.path);
+      cfg.onReveal?.();
     };
     revealBtn.onkeydown = (e) => {
       if (e.key === "Enter" || e.key === " ") e.stopPropagation();
@@ -221,7 +246,7 @@ function buildRecentRow(item: RecentItem, opts: WelcomeOpts): HTMLElement {
   delBtn.innerHTML = ICONS.close;
   delBtn.onclick = (e) => {
     e.stopPropagation();
-    opts.onRemoveRecent(item.path);
+    cfg.onRemove();
   };
   delBtn.onkeydown = (e) => {
     if (e.key === "Enter" || e.key === " ") e.stopPropagation();
@@ -230,31 +255,31 @@ function buildRecentRow(item: RecentItem, opts: WelcomeOpts): HTMLElement {
   actionsEl.appendChild(delBtn);
   trailing.append(timeEl, actionsEl);
 
-  row.onclick = () => opts.onOpenRecent(item.path);
+  row.onclick = () => cfg.onOpen();
   row.onkeydown = (e) => {
     if (e.key === "Enter" || e.key === " ") {
       e.preventDefault();
-      opts.onOpenRecent(item.path);
+      cfg.onOpen();
     }
   };
   row.oncontextmenu = (e) => {
     e.preventDefault();
     e.stopPropagation();
     const menuItems: MenuItem[] = [
-      { label: "打开文件", icon: ICONS.file, onSelect: () => opts.onOpenRecent(item.path) },
+      { label: cfg.openLabel, icon: cfg.openIcon, onSelect: cfg.onOpen },
     ];
-    if (opts.onRevealRecent) {
+    if (cfg.onReveal) {
       menuItems.push({
-        label: "打开文件所在位置",
+        label: cfg.revealLabel,
         icon: ICONS.reveal,
-        onSelect: () => opts.onRevealRecent?.(item.path),
+        onSelect: () => cfg.onReveal?.(),
       });
     }
-    if (opts.onCopyRecentPath) {
+    if (cfg.onCopyPath) {
       menuItems.push({
-        label: "复制文件路径",
+        label: cfg.copyLabel,
         icon: ICONS.copy,
-        onSelect: () => opts.onCopyRecentPath?.(item.path),
+        onSelect: () => cfg.onCopyPath?.(),
       });
     }
     menuItems.push(
@@ -263,61 +288,343 @@ function buildRecentRow(item: RecentItem, opts: WelcomeOpts): HTMLElement {
         label: "从最近列表中移除",
         icon: ICONS.trash,
         danger: true,
-        onSelect: () => opts.onRemoveRecent(item.path),
+        onSelect: cfg.onRemove,
       }
     );
     openMenu({ x: e.clientX, y: e.clientY }, menuItems);
   };
 
-  row.append(fileIcon, info, trailing);
+  row.append(iconEl, info, trailing);
+  return row;
+}
+
+function buildRecentRow(item: RecentItem, opts: WelcomeOpts): HTMLElement {
+  const kind = badgeKind(item.kind, item.name);
+  return buildWelcomeRecentRowBase({
+    iconClass: kind,
+    iconSvg: iconForBadgeKind(kind),
+    name: item.name,
+    path: item.path,
+    openedAt: item.openedAt,
+    badgeClass: kind,
+    badgeText: kind.toUpperCase(),
+    openLabel: "打开文件",
+    openIcon: ICONS.file,
+    revealLabel: "打开文件所在位置",
+    copyLabel: "复制文件路径",
+    onOpen: () => opts.onOpenRecent(item.path),
+    onReveal: opts.onRevealRecent ? () => opts.onRevealRecent?.(item.path) : undefined,
+    onCopyPath: opts.onCopyRecentPath ? () => opts.onCopyRecentPath?.(item.path) : undefined,
+    onRemove: () => opts.onRemoveRecent(item.path),
+  });
+}
+
+function buildRecentFolderRow(item: RecentFolder, opts: WelcomeOpts): HTMLElement {
+  return buildWelcomeRecentRowBase({
+    iconClass: "folder",
+    iconSvg: ICONS.folder,
+    name: item.name,
+    path: item.path,
+    openedAt: item.openedAt,
+    badgeClass: "folder",
+    badgeText: "FOLDER",
+    openLabel: "打开文件夹",
+    openIcon: ICONS.folderOpen,
+    revealLabel: "在 Finder 中显示",
+    copyLabel: "复制文件夹路径",
+    onOpen: () => opts.onOpenRecentFolder(item.path),
+    onReveal: opts.onRevealRecentFolder
+      ? () => opts.onRevealRecentFolder?.(item.path)
+      : undefined,
+    onCopyPath: opts.onCopyRecentPath ? () => opts.onCopyRecentPath?.(item.path) : undefined,
+    onRemove: () => opts.onRemoveRecentFolder(item.path),
+  });
+}
+
+function buildWebDocRow(
+  item: WebDocItem,
+  opts: WelcomeOpts,
+  groupById: Map<string, WebDocGroup>
+): HTMLElement {
+  const row = makeEl("div", "w-recent-item w-recent-web-item");
+  row.setAttribute("role", "button");
+  row.tabIndex = 0;
+  row.title = item.url;
+
+  const iconEl = makeEl("span", "w-file-icon web");
+  iconEl.innerHTML = ICONS.globe;
+
+  const info = makeEl("div", "w-recent-info");
+  const nameRow = makeEl("div", "w-recent-name-row");
+  const nameEl = makeEl("span", "w-recent-name", displayWebDocTitle(item));
+  const provMeta = WEB_PROVIDERS[item.provider] ?? WEB_PROVIDERS.web;
+  const badge = makeEl("span", `web-provider-badge ${provMeta.badgeClass}`, provMeta.shortLabel);
+  badge.title = provMeta.label;
+  nameRow.append(nameEl, badge);
+
+  if (item.pinned) {
+    const pinEl = makeEl("span", "w-web-pin");
+    pinEl.title = "已置顶";
+    pinEl.innerHTML = ICONS.pin;
+    nameRow.appendChild(pinEl);
+  }
+
+  const subRow = makeEl("div", "w-recent-path w-web-sub-row");
+  const group = item.groupId ? groupById.get(item.groupId) : undefined;
+  if (group) {
+    const gBadge = makeEl("span", "web-doc-group-badge");
+    const gDot = makeEl("span", "web-group-dot");
+    if (group.color) gDot.classList.add(`wd-dot-${group.color}`);
+    const gName = makeEl("span", "", group.name);
+    gBadge.append(gDot, gName);
+    subRow.appendChild(gBadge);
+  } else {
+    subRow.appendChild(makeEl("span", "w-web-host", formatWebUrlHost(item.url) || item.url));
+  }
+
+  for (const tag of item.tags.slice(0, 3)) {
+    subRow.appendChild(makeEl("span", "w-web-tag", `#${tag}`));
+  }
+
+  info.append(nameRow, subRow);
+
+  const trailing = makeEl("div", "w-recent-trailing");
+  const timeEl = makeEl("span", "w-recent-time", formatRelativeTime(item.lastVisitedAt));
+  const actionsEl = makeEl("div", "w-recent-actions");
+
+  if (opts.onEditWebDoc) {
+    const editBtn = makeEl("button", "w-recent-reveal");
+    editBtn.type = "button";
+    editBtn.title = "归类与编辑";
+    editBtn.setAttribute("aria-label", "归类与编辑");
+    editBtn.innerHTML = ICONS.tag;
+    editBtn.onclick = (e) => {
+      e.stopPropagation();
+      opts.onEditWebDoc?.(item);
+    };
+    editBtn.onkeydown = (e) => {
+      if (e.key === "Enter" || e.key === " ") e.stopPropagation();
+    };
+    actionsEl.appendChild(editBtn);
+  }
+
+  const delBtn = makeEl("button", "w-recent-del");
+  delBtn.type = "button";
+  delBtn.title = "移除记录";
+  delBtn.setAttribute("aria-label", "移除");
+  delBtn.innerHTML = ICONS.close;
+  delBtn.onclick = (e) => {
+    e.stopPropagation();
+    opts.onRemoveWebDoc?.(item.id);
+  };
+  delBtn.onkeydown = (e) => {
+    if (e.key === "Enter" || e.key === " ") e.stopPropagation();
+  };
+
+  actionsEl.appendChild(delBtn);
+  trailing.append(timeEl, actionsEl);
+
+  const openDoc = (): void => {
+    opts.onOpenWebDoc?.(item.url);
+  };
+  const copyLink = (): void => {
+    if (opts.onCopyRecentPath) {
+      opts.onCopyRecentPath(item.url);
+    } else if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(item.url).catch(() => {});
+    }
+  };
+
+  row.onclick = openDoc;
+  row.onkeydown = (e) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      openDoc();
+    }
+  };
+  row.oncontextmenu = (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const menuItems: MenuItem[] = [
+      { label: "打开网页", icon: ICONS.globe, onSelect: openDoc },
+    ];
+    if (opts.onEditWebDoc) {
+      menuItems.push({
+        label: "归类与编辑",
+        icon: ICONS.tag,
+        onSelect: () => opts.onEditWebDoc?.(item),
+      });
+    }
+    if (opts.onOpenExternalWebDoc) {
+      menuItems.push({
+        label: "在外部浏览器打开",
+        icon: ICONS.externalLink,
+        onSelect: () => opts.onOpenExternalWebDoc?.(item.url),
+      });
+    }
+    menuItems.push({
+      label: "复制链接",
+      icon: ICONS.copy,
+      onSelect: copyLink,
+    });
+    menuItems.push(
+      { type: "sep" },
+      {
+        label: "移除记录",
+        icon: ICONS.trash,
+        danger: true,
+        onSelect: () => opts.onRemoveWebDoc?.(item.id),
+      }
+    );
+    openMenu({ x: e.clientX, y: e.clientY }, menuItems);
+  };
+
+  row.append(iconEl, info, trailing);
   return row;
 }
 
 function buildRecentPanel(opts: WelcomeOpts): HTMLElement {
   const recent = makeEl("section", "w-recent");
-  recent.setAttribute("aria-label", "历史文件");
+  recent.setAttribute("aria-label", "历史记录");
 
   const panel = makeEl("div", "w-recent-panel");
-  const head = makeEl("div", "w-recent-head");
+  const webDocs = opts.webDocs ?? [];
+  const webGroups = opts.webGroups ?? [];
+  const groupById = new Map(webGroups.map((g) => [g.id, g]));
 
-  const titleWrap = makeEl("div", "w-recent-title-wrap");
-  const iconEl = makeEl("span", "w-recent-icon");
-  iconEl.innerHTML = ICONS.clock;
-  const titleEl = makeEl("span", "w-recent-title", "历史文件");
-  titleWrap.append(iconEl, titleEl);
+  const renderPanel = (): void => {
+    panel.innerHTML = "";
+    const tab =
+      activeWelcomeRecentTab ??
+      (opts.recent.length === 0 && opts.recentFolders.length === 0 && webDocs.length > 0
+        ? "web"
+        : opts.recent.length === 0 && opts.recentFolders.length > 0
+          ? "folders"
+          : "files");
 
-  const hasRecent = opts.recent.length > 0;
-  if (hasRecent) {
-    titleWrap.appendChild(makeEl("span", "w-recent-count", String(opts.recent.length)));
-  }
+    const head = makeEl("div", "w-recent-head");
+    const tabs = makeEl("div", "w-recent-tabs");
+    tabs.setAttribute("role", "tablist");
 
-  head.appendChild(titleWrap);
+    const makeTab = (
+      id: "files" | "folders" | "web",
+      label: string,
+      count: number
+    ): HTMLButtonElement => {
+      const btn = makeEl("button", "w-recent-tab" + (tab === id ? " active" : ""));
+      btn.type = "button";
+      btn.setAttribute("role", "tab");
+      btn.setAttribute("aria-selected", String(tab === id));
+      const labelEl = makeEl("span", "", label);
+      const countEl = makeEl("span", "w-recent-count", String(count));
+      btn.append(labelEl, countEl);
+      btn.onclick = () => {
+        if (tab === id) return;
+        activeWelcomeRecentTab = id;
+        renderPanel();
+      };
+      return btn;
+    };
 
-  if (hasRecent) {
-    const clearBtn = makeEl("button", "w-recent-clear", "清空");
-    clearBtn.type = "button";
-    clearBtn.onclick = () => opts.onClearRecent();
-    head.appendChild(clearBtn);
-  }
+    tabs.append(
+      makeTab("files", "历史文件", opts.recent.length),
+      makeTab("folders", "历史文件夹", opts.recentFolders.length),
+      makeTab("web", "网页收藏", webDocs.length)
+    );
+    head.appendChild(tabs);
 
-  panel.appendChild(head);
-
-  if (hasRecent) {
-    const list = makeEl("div", "w-recent-list");
-    for (const item of opts.recent) {
-      list.appendChild(buildRecentRow(item, opts));
+    const activeLen =
+      tab === "files"
+        ? opts.recent.length
+        : tab === "folders"
+          ? opts.recentFolders.length
+          : webDocs.length;
+    if (activeLen > 0) {
+      const clearBtn = makeEl(
+        "button",
+        "w-recent-clear",
+        tab === "web" ? "清空历史" : "清空"
+      );
+      clearBtn.type = "button";
+      clearBtn.onclick = () => {
+        if (tab === "files") opts.onClearRecent();
+        else if (tab === "folders") opts.onClearRecentFolders();
+        else opts.onClearWebHistory?.();
+      };
+      head.appendChild(clearBtn);
     }
-    panel.appendChild(list);
-  } else {
-    const empty = makeEl("div", "w-recent-empty");
-    const emptyIcon = makeEl("span", "w-recent-empty-icon");
-    emptyIcon.innerHTML = ICONS.clock;
-    const emptyTitle = makeEl("div", "w-recent-empty-title", "暂无历史文件");
-    const emptySub = makeEl("div", "w-recent-empty-sub", "打开或保存的文档会显示在这里");
-    empty.append(emptyIcon, emptyTitle, emptySub);
-    panel.appendChild(empty);
-  }
 
+    panel.appendChild(head);
+
+    if (tab === "files") {
+      if (opts.recent.length > 0) {
+        const list = makeEl("div", "w-recent-list");
+        for (const item of opts.recent) {
+          list.appendChild(buildRecentRow(item, opts));
+        }
+        panel.appendChild(list);
+      } else {
+        const empty = makeEl("div", "w-recent-empty");
+        const emptyIcon = makeEl("span", "w-recent-empty-icon");
+        emptyIcon.innerHTML = ICONS.clock;
+        const emptyTitle = makeEl("div", "w-recent-empty-title", "暂无历史文件");
+        const emptySub = makeEl("div", "w-recent-empty-sub", "打开或保存的文档会显示在这里");
+        empty.append(emptyIcon, emptyTitle, emptySub);
+        panel.appendChild(empty);
+      }
+    } else if (tab === "folders") {
+      if (opts.recentFolders.length > 0) {
+        const list = makeEl("div", "w-recent-list");
+        for (const item of opts.recentFolders) {
+          list.appendChild(buildRecentFolderRow(item, opts));
+        }
+        panel.appendChild(list);
+      } else {
+        const empty = makeEl("div", "w-recent-empty");
+        const emptyIcon = makeEl("span", "w-recent-empty-icon");
+        emptyIcon.innerHTML = ICONS.folder;
+        const emptyTitle = makeEl("div", "w-recent-empty-title", "暂无历史文件夹");
+        const emptySub = makeEl("div", "w-recent-empty-sub", "打开本地文件夹后将自动记录");
+        empty.append(emptyIcon, emptyTitle, emptySub);
+        panel.appendChild(empty);
+      }
+    } else if (webDocs.length > 0) {
+      const MAX_WELCOME_WEB_DOCS = 24;
+      const list = makeEl("div", "w-recent-list");
+      const visibleWebDocs = webDocs.slice(0, MAX_WELCOME_WEB_DOCS);
+      for (const item of visibleWebDocs) {
+        list.appendChild(buildWebDocRow(item, opts, groupById));
+      }
+      if (webDocs.length > MAX_WELCOME_WEB_DOCS) {
+        const moreBtn = makeEl(
+          "button",
+          "w-recent-more-btn",
+          `显示最近 ${MAX_WELCOME_WEB_DOCS} 条（共 ${webDocs.length} 条）· 在侧边栏查看全部`
+        );
+        moreBtn.type = "button";
+        moreBtn.onclick = () => opts.onOpenWebSidebar?.();
+        list.appendChild(moreBtn);
+      }
+      panel.appendChild(list);
+    } else {
+      const empty = makeEl("div", "w-recent-empty");
+      const emptyIcon = makeEl("span", "w-recent-empty-icon");
+      emptyIcon.innerHTML = ICONS.globe;
+      const emptyTitle = makeEl("div", "w-recent-empty-title", "暂无网页记录");
+      const emptySub = makeEl(
+        "div",
+        "w-recent-empty-sub",
+        "仅留存手动导入或归类的链接 · 右上角可查全量网页历史"
+      );
+      const emptyBtn = makeEl("button", "w-recent-empty-btn", "打开网页 (⌘L)");
+      emptyBtn.type = "button";
+      emptyBtn.onclick = () => opts.onOpenWebUrl?.();
+      empty.append(emptyIcon, emptyTitle, emptySub, emptyBtn);
+      panel.appendChild(empty);
+    }
+  };
+
+  renderPanel();
   recent.appendChild(panel);
   return recent;
 }
@@ -614,13 +921,31 @@ export function renderWelcome(container: HTMLElement, opts: WelcomeOpts): void {
       opts.onOpen
     ),
     makeActionCard(
+      "folder",
+      ICONS.folder,
+      "打开文件夹",
+      "⌥⌘O",
+      "侧边栏浏览目录内全部支持文档",
+      "02 / FOLDER",
+      opts.onOpenFolder
+    ),
+    makeActionCard(
       "new",
       ICONS.plus,
       "新建文件",
       "⌘N",
       "自选 10 种文档与代码格式 · 默认 Markdown",
-      "02 / NEW",
+      "03 / NEW",
       opts.onNew
+    ),
+    makeActionCard(
+      "web",
+      ICONS.globe,
+      "打开网页",
+      "⌘L",
+      "博客 / 文档等任意网页 · 分组归类收藏",
+      "04 / WEB",
+      () => opts.onOpenWebUrl?.()
     )
   );
 
@@ -634,7 +959,9 @@ export function renderWelcome(container: HTMLElement, opts: WelcomeOpts): void {
   const shortcuts = makeEl("div", "w-shortcuts");
   shortcuts.append(
     makeShortcutHint("⌘O", "打开"),
+    makeShortcutHint("⌥⌘O", "打开文件夹"),
     makeShortcutHint("⌘N", "新建文件"),
+    makeShortcutHint("⌘L", "打开网页"),
     makeShortcutHint("⌘T", "新建标签页"),
     makeShortcutHint("⌘/", "快捷键")
   );

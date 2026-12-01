@@ -99,7 +99,7 @@ func (s *server) handleFontCSS(w http.ResponseWriter, r *http.Request) {
 					style = "italic"
 				}
 				fmt.Fprintf(&buf,
-					"@font-face {\n  font-family: %s;\n  src: url('/api/font-file?family=%s&i=%d') format('%s');\n  font-weight: %s;\n  font-style: %s;\n  font-display: swap;\n}\n",
+					"@font-face {\n  font-family: %s;\n  src: url('font-file?family=%s&i=%d') format('%s');\n  font-weight: %s;\n  font-style: %s;\n  font-display: swap;\n}\n",
 					quotedFamily, escapedQuery, idx, cssFormat, weightCSS, style,
 				)
 			}
@@ -164,6 +164,9 @@ func (s *server) handleBgImageGet(w http.ResponseWriter, r *http.Request) {
 
 // POST /api/bg-image?name=... (body = raw image bytes) → Prefs
 func (s *server) handleBgImageUpload(w http.ResponseWriter, r *http.Request) {
+	if s.rejectEmbed(w) {
+		return
+	}
 	raw, err := io.ReadAll(io.LimitReader(r.Body, maxBgImageBytes+1))
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
@@ -183,6 +186,9 @@ func (s *server) handleBgImageUpload(w http.ResponseWriter, r *http.Request) {
 
 // POST /api/bg-image-pick → {"prefs": Prefs} | {"cancelled": true}
 func (s *server) handleBgImagePick(w http.ResponseWriter, r *http.Request) {
+	if s.rejectEmbed(w) {
+		return
+	}
 	if s.headless || s.hooks.OpenSingleImageDialog == nil {
 		writeErrMsg(w, http.StatusBadRequest, "no window")
 		return
@@ -234,6 +240,9 @@ func (s *server) handleBgImagePick(w http.ResponseWriter, r *http.Request) {
 
 // DELETE /api/bg-image → Prefs
 func (s *server) handleBgImageDelete(w http.ResponseWriter, r *http.Request) {
+	if s.rejectEmbed(w) {
+		return
+	}
 	if dir := s.prefs.Dir(); dir != "" {
 		removeOtherBgImages(dir, "")
 	}

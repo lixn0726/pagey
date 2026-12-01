@@ -298,3 +298,89 @@ func TestTextSavePermissionsAndValidation(t *testing.T) {
 		t.Fatalf("expected error saving BlankText without path")
 	}
 }
+
+func TestEmbedTextLoadingAndStandaloneIsolation(t *testing.T) {
+	dir := t.TempDir()
+
+	codeCases := []struct {
+		name     string
+		content  string
+		wantLang string
+	}{
+		{"Main.java", "public class Main {}\n", "java"},
+		{"main.go", "package main\nfunc main() {}\n", "go"},
+		{"lib.rs", "pub fn hello() {}\n", "rust"},
+		{"app.ts", "export const x: number = 1;\n", "typescript"},
+		{"mod.mts", "export const m = 1;\n", "typescript"},
+		{"mod.cts", "export = 1;\n", "typescript"},
+		{"App.tsx", "export const App = () => <div />;\n", "tsx"},
+		{"index.js", "export default 42;\n", "javascript"},
+		{"index.mjs", "export const x = 1;\n", "javascript"},
+		{"index.cjs", "module.exports = {};\n", "javascript"},
+		{"App.jsx", "export const App = () => <span />;\n", "jsx"},
+		{"Makefile", "all:\n\tgo test ./...\n", "txt"},
+		{"Cargo.toml", "[package]\nname = \"demo\"\n", "txt"},
+		{"build.sh", "#!/usr/bin/env bash\necho ok\n", "txt"},
+		{".env", "PORT=8080\n", "txt"},
+		{"empty", "", "txt"},
+	}
+
+	for _, tc := range codeCases {
+		p := filepath.Join(dir, tc.name)
+		if err := os.WriteFile(p, []byte(tc.content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// Standalone APIs MUST still reject code and unknown text extensions.
+		if _, err := Load(p); err == nil {
+			t.Fatalf("standalone Load(%q) unexpectedly succeeded", tc.name)
+		}
+		if _, err := LoadBytes(tc.name, []byte(tc.content)); err == nil {
+			t.Fatalf("standalone LoadBytes(%q) unexpectedly succeeded", tc.name)
+		}
+		if _, ok := KindForExt(tc.name); ok {
+			t.Fatalf("KindForExt(%q) unexpectedly returned true", tc.name)
+		}
+
+		// Embed APIs MUST load them as KindText with expected Lang.
+		doc, err := LoadEmbed(p)
+		if err != nil {
+			t.Fatalf("LoadEmbed(%q): %v", tc.name, err)
+		}
+		if doc.Kind != KindText || doc.Lang != tc.wantLang || doc.Text != tc.content {
+			t.Fatalf("LoadEmbed(%q) = {kind:%q lang:%q text:%q}, want lang %q", tc.name, doc.Kind, doc.Lang, doc.Text, tc.wantLang)
+		}
+
+		docB, err := LoadBytesEmbed(tc.name, []byte(tc.content))
+		if err != nil {
+			t.Fatalf("LoadBytesEmbed(%q): %v", tc.name, err)
+		}
+		if docB.Kind != KindText || docB.Lang != tc.wantLang || docB.Text != tc.content {
+			t.Fatalf("LoadBytesEmbed(%q) = {kind:%q lang:%q}, want lang %q", tc.name, docB.Kind, docB.Lang, tc.wantLang)
+		}
+	}
+
+	// Binary & legacy Office rejections in embed mode.
+	binCases := []struct {
+		name string
+		data []byte
+	}{
+		{"image.png", []byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")},
+		{"nul.go", []byte("package main\x00")},
+		{"bad.rs", []byte{0xff, 0xfe, 0xfd}},
+		{"legacy.xls", []byte("not-xlsx")},
+		{"legacy.doc", []byte("not-docx")},
+	}
+	for _, bc := range binCases {
+		p := filepath.Join(dir, bc.name)
+		if err := os.WriteFile(p, bc.data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadEmbed(p); err == nil {
+			t.Fatalf("LoadEmbed(%q) should fail", bc.name)
+		}
+		if _, err := LoadBytesEmbed(bc.name, bc.data); err == nil {
+			t.Fatalf("LoadBytesEmbed(%q) should fail", bc.name)
+		}
+	}
+}

@@ -31,17 +31,45 @@ var textLangByExt = map[string]string{
 	".txt":    "txt",
 }
 
+var embedCodeLangByExt = map[string]string{
+	".java": "java",
+	".go":   "go",
+	".rs":   "rust",
+	".ts":   "typescript",
+	".mts":  "typescript",
+	".cts":  "typescript",
+	".tsx":  "tsx",
+	".js":   "javascript",
+	".mjs":  "javascript",
+	".cjs":  "javascript",
+	".jsx":  "jsx",
+}
+
 // TextLangForExt maps a file extension (e.g. ".yaml") to its text language identifier.
 func TextLangForExt(ext string) (string, bool) {
 	lang, ok := textLangByExt[strings.ToLower(ext)]
 	return lang, ok
 }
 
-func loadText(path, name string) (*Doc, error) {
+// EmbedTextLangForExt maps a file extension to its text or code language identifier in embed mode.
+func EmbedTextLangForExt(ext string) (string, bool) {
+	lower := strings.ToLower(ext)
+	if lang, ok := textLangByExt[lower]; ok {
+		return lang, true
+	}
+	lang, ok := embedCodeLangByExt[lower]
+	return lang, ok
+}
+
+func readTextFile(path string) ([]byte, error) {
 	if info, err := os.Stat(path); err == nil && info.Size() > maxTextBytes {
 		return nil, fmt.Errorf("文件超过 20 MB，暂不支持直接打开")
 	}
-	raw, err := os.ReadFile(path)
+	return os.ReadFile(path)
+}
+
+func loadText(path, name string) (*Doc, error) {
+	raw, err := readTextFile(path)
 	if err != nil {
 		return nil, err
 	}
@@ -53,6 +81,26 @@ func loadTextBytes(name string, raw []byte, path string) (*Doc, error) {
 	if !ok {
 		return nil, extErr(name)
 	}
+	return parseTextBytes(name, lang, raw, path)
+}
+
+func loadEmbedText(path, name string) (*Doc, error) {
+	raw, err := readTextFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return loadEmbedTextBytes(name, raw, path)
+}
+
+func loadEmbedTextBytes(name string, raw []byte, path string) (*Doc, error) {
+	lang, ok := EmbedTextLangForExt(extOf(name))
+	if !ok {
+		lang = "txt"
+	}
+	return parseTextBytes(name, lang, raw, path)
+}
+
+func parseTextBytes(name, lang string, raw []byte, path string) (*Doc, error) {
 	if len(raw) > maxTextBytes {
 		return nil, fmt.Errorf("文件超过 20 MB，暂不支持直接打开")
 	}

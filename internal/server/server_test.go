@@ -103,7 +103,7 @@ func TestPrefsStoreLoadNormalization(t *testing.T) {
 
 func TestPrefsStoreUpdateAndPersist(t *testing.T) {
 	dir := t.TempDir()
-	prefsPath := filepath.Join(dir, "goffice", "prefs.json")
+	prefsPath := filepath.Join(dir, "pagey", "prefs.json")
 	store := newPrefsStore(prefsPath)
 
 	dark := "dark"
@@ -578,23 +578,27 @@ func TestSpawnArgv(t *testing.T) {
 func TestPendingOpensEndpoint(t *testing.T) {
 	dist := fstest.MapFS{"index.html": {Data: []byte("ok")}}
 
-	// Nil DrainPendingOpens hook returns 200 {"paths":[]}.
+	// Nil DrainPendingOpens hook returns 200 {"paths":[],"urls":[]}.
 	hNil := newWithPrefs(dist, true, nil, Hooks{}, "")
 	rec := doJSONReq(t, hNil, http.MethodGet, "/api/pending-opens", nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("nil hook status = %d: %s", rec.Code, rec.Body.String())
 	}
-	if strings.TrimSpace(rec.Body.String()) != `{"paths":[]}` {
-		t.Fatalf("nil hook body = %s, want {\"paths\":[]}", rec.Body.String())
+	if strings.TrimSpace(rec.Body.String()) != `{"paths":[],"urls":[]}` {
+		t.Fatalf("nil hook body = %s, want {\"paths\":[],\"urls\":[]}", rec.Body.String())
 	}
 	var nilResp struct {
-		Paths []string `json:"paths"`
+		Paths []string         `json:"paths"`
+		URLs  []PendingWebOpen `json:"urls"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &nilResp); err != nil {
 		t.Fatal(err)
 	}
 	if nilResp.Paths == nil || len(nilResp.Paths) != 0 {
 		t.Fatalf("nil hook Paths = %#v, want empty non-nil slice", nilResp.Paths)
+	}
+	if nilResp.URLs == nil || len(nilResp.URLs) != 0 {
+		t.Fatalf("nil hook URLs = %#v, want empty non-nil slice", nilResp.URLs)
 	}
 
 	// Populated DrainPendingOpens returns queued paths once, then empty.
@@ -612,7 +616,8 @@ func TestPendingOpensEndpoint(t *testing.T) {
 		t.Fatalf("first drain status = %d: %s", rec.Code, rec.Body.String())
 	}
 	var firstResp struct {
-		Paths []string `json:"paths"`
+		Paths []string         `json:"paths"`
+		URLs  []PendingWebOpen `json:"urls"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &firstResp); err != nil {
 		t.Fatal(err)
@@ -626,17 +631,21 @@ func TestPendingOpensEndpoint(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("second drain status = %d: %s", rec.Code, rec.Body.String())
 	}
-	if strings.TrimSpace(rec.Body.String()) != `{"paths":[]}` {
-		t.Fatalf("second drain body = %s, want {\"paths\":[]}", rec.Body.String())
+	if strings.TrimSpace(rec.Body.String()) != `{"paths":[],"urls":[]}` {
+		t.Fatalf("second drain body = %s, want {\"paths\":[],\"urls\":[]}", rec.Body.String())
 	}
 	var secondResp struct {
-		Paths []string `json:"paths"`
+		Paths []string         `json:"paths"`
+		URLs  []PendingWebOpen `json:"urls"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &secondResp); err != nil {
 		t.Fatal(err)
 	}
 	if secondResp.Paths == nil || len(secondResp.Paths) != 0 {
 		t.Fatalf("second drain Paths = %#v, want empty non-nil slice", secondResp.Paths)
+	}
+	if secondResp.URLs == nil || len(secondResp.URLs) != 0 {
+		t.Fatalf("second drain URLs = %#v, want empty non-nil slice", secondResp.URLs)
 	}
 }
 
@@ -2442,13 +2451,13 @@ func TestHTTPFontCSSAndFontFile(t *testing.T) {
 	if !strings.Contains(css, `font-family: "JetBrains Mono";`) {
 		t.Fatalf("missing font-family in CSS: %s", css)
 	}
-	if !strings.Contains(css, `src: url('/api/font-file?family=JetBrains+Mono&i=0') format('opentype');`) {
+	if !strings.Contains(css, `src: url('font-file?family=JetBrains+Mono&i=0') format('opentype');`) {
 		t.Fatalf("missing otf src in CSS: %s", css)
 	}
 	if !strings.Contains(css, `font-weight: 400;`) || !strings.Contains(css, `font-style: normal;`) {
 		t.Fatalf("missing regular weight/style in CSS: %s", css)
 	}
-	if !strings.Contains(css, `src: url('/api/font-file?family=JetBrains+Mono&i=1') format('woff2');`) ||
+	if !strings.Contains(css, `src: url('font-file?family=JetBrains+Mono&i=1') format('woff2');`) ||
 		!strings.Contains(css, `font-weight: 700;`) ||
 		!strings.Contains(css, `font-style: italic;`) {
 		t.Fatalf("missing bold-italic woff2 rule in CSS: %s", css)
@@ -2466,7 +2475,7 @@ func TestHTTPFontCSSAndFontFile(t *testing.T) {
 	}
 	varCSS := recVar.Body.String()
 	if !strings.Contains(varCSS, `font-family: "Variable Sans";`) ||
-		!strings.Contains(varCSS, `src: url('/api/font-file?family=Variable+Sans&i=0') format('truetype');`) ||
+		!strings.Contains(varCSS, `src: url('font-file?family=Variable+Sans&i=0') format('truetype');`) ||
 		!strings.Contains(varCSS, `font-weight: 100 900;`) ||
 		!strings.Contains(varCSS, `font-style: normal;`) {
 		t.Fatalf("unexpected variable font CSS: %s", varCSS)
@@ -2569,4 +2578,34 @@ func TestHTTPRevealEndpoint(t *testing.T) {
 	// RevealFile returning an error -> 500.
 	revealErr = fmt.Errorf("finder launch failed")
 	assertErrCode(t, doJSONReq(t, h, http.MethodPost, "/api/reveal", map[string]string{"path": filePath}), http.StatusInternalServerError, "finder launch failed")
+}
+
+func TestStandaloneServerRejectsCodeAndUnknownText(t *testing.T) {
+	dir := t.TempDir()
+	goPath := writeTempFile(t, dir, "main.go", "package main\n")
+	mkPath := writeTempFile(t, dir, "Makefile", "all:\n\techo ok\n")
+	dist := fstest.MapFS{"index.html": {Data: []byte("ok")}}
+
+	h := newWithPrefs(dist, true, nil, Hooks{}, "")
+	for _, p := range []string{goPath, mkPath} {
+		rec := doJSONReq(t, h, http.MethodPost, "/api/open", map[string]string{"path": p})
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("standalone /api/open %s status=%d, want 400: %s", p, rec.Code, rec.Body.String())
+		}
+	}
+
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"main.go", "package main\n"},
+		{"Makefile", "all:\n"},
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/api/open-bytes?name="+tc.name, strings.NewReader(tc.body))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("standalone /api/open-bytes %s status=%d, want 400: %s", tc.name, rec.Code, rec.Body.String())
+		}
+	}
 }

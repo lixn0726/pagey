@@ -6,12 +6,19 @@ import type {
   CellStyle,
   Doc,
   MdImageRef,
+  PendingWebOpen,
   Prefs,
   Sheet,
+  SidebarSide,
   TextLang,
   ThemeMode,
   ToolbarPos,
   UiStyle,
+  WebDocGroup,
+  WebDocItem,
+  WebDocsLibrary,
+  WebGroupColor,
+  WebTabEvent,
 } from "./api";
 import { createToolbarDock } from "./toolbarDock";
 import {
@@ -24,9 +31,12 @@ import {
   setSplitRatio,
   createTab,
   createStartTab,
+  createWebTab,
   replaceTabDoc,
+  replaceTabWithWeb,
   setActiveTabId,
   findTabByPath,
+  findTabByWebUrl,
   findTabById,
   findNestedTabByParent,
   openLinkedSplit,
@@ -39,6 +49,7 @@ import {
   uniqueUntitledName,
   type DocTab,
   type NestedBreadcrumbFrame,
+  type WebTabState,
 } from "./store";
 import { pageyLogoSvg, pageyToolLogoSvg } from "./brand";
 import { createTabDragController, type SplitSide } from "./tabDrag";
@@ -79,6 +90,7 @@ import {
   type TextToolbarState,
 } from "./textEditor";
 import {
+  CODE_LANG_ORDER,
   TEXT_FORMATS,
   inferTextLang,
   isTextExt,
@@ -106,22 +118,75 @@ import {
   openMenu,
   openPopover,
   promptLinkDialog,
+  setOverlayChangeListener,
   showShortcutsModal,
   toast,
   type MenuItem,
 } from "./ui";
 import { badgeKind, openRecentPopover } from "./recent";
+import {
+  clampSidebarWidth,
+  createFolderSidebar,
+  DEFAULT_SIDEBAR_WIDTH,
+} from "./folderSidebar";
 import { openAppearancePopover } from "./appearance";
 import { renderWelcome } from "./welcome";
 import { DEFAULT_NEW_FORMAT, type NewDocFormat } from "./docFormats";
 import { openNewDocModal } from "./newDocModal";
-import { createFindBar } from "./find";
+import { createFindBar, type FindTarget } from "./find";
 import {
   initPaperSelectionHighlight,
   syncPaperSelectionHighlight,
 } from "./paperSelection";
+import {
+  detectWebProvider,
+  displayWebDocTitle,
+  formatWebUrlHost,
+  isPlaceholderWebTitle,
+  isTransientWebUrl,
+  normalizeInputWebUrl,
+  WEB_PROVIDERS,
+} from "./webDocs";
+import { createWebTabManager } from "./webTabController";
+import {
+  createWebDocsSidebar,
+  openWebDocEditModal,
+  openWebUrlModal,
+} from "./webDocsSidebar";
+import { openWebHistoryModal } from "./webHistoryModal";
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
+
+const urlParams = new URLSearchParams(window.location.search);
+const EMBED_MODE = urlParams.get("embed") === "1";
+const EMBED_CHROME: "compact" | "workspace" =
+  urlParams.get("chrome") === "workspace" ? "workspace" : "compact";
+let embedReadOnly = false;
+
+if (EMBED_MODE) {
+  document.documentElement.dataset.embed = "1";
+  document.body.dataset.embed = "1";
+  document.documentElement.dataset.embedChrome = EMBED_CHROME;
+  document.body.dataset.embedChrome = EMBED_CHROME;
+}
+
+function postToParent(payload: Record<string, unknown>): void {
+  if (EMBED_MODE && window.parent && window.parent !== window) {
+    window.parent.postMessage(payload, window.location.origin);
+  }
+}
+
+function setEmbedReadOnly(ro: boolean): void {
+  embedReadOnly = ro;
+  if (ro) {
+    document.documentElement.dataset.embedReadonly = "1";
+  } else {
+    delete document.documentElement.dataset.embedReadonly;
+  }
+  if (store.doc?.kind === "text") {
+    activeText()?.setReadOnly(ro);
+  }
+}
 
 function mustQuery<T extends HTMLElement>(root: ParentNode, selector: string): T {
   const el = root.querySelector<T>(selector);
@@ -132,6 +197,9 @@ function mustQuery<T extends HTMLElement>(root: ParentNode, selector: string): T
 const paneTabsEl = (idx: 0 | 1): HTMLElement => $(idx === 0 ? "tabs" : "tabs-1");
 
 const appBgLayer = $("app-bg-layer");
+const workspaceEl = $("workspace");
+const folderSidebarEl = $("folder-sidebar");
+const folderResizerEl = $("folder-resizer");
 const main = $("main");
 const splitResizer = $("split-resizer");
 const splitDropPreview = $("split-drop-preview");
@@ -142,6 +210,7 @@ const btnToolbar = $<HTMLButtonElement>("btn-toolbar");
 const btnToolbarSvg = $("btn-toolbar-svg");
 const docTabsEl = $("doc-tabs");
 const btnTabAdd = $<HTMLButtonElement>("doc-tab-add");
+const btnFolderSidebar = $<HTMLButtonElement>("btn-folder-sidebar");
 const docBadge = $("doc-badge");
 const docMeta = $("doc-meta");
 const nameText = $("name-text");
@@ -179,6 +248,14 @@ const docxTableTools = $("docx-table-tools");
 const mdBlockSel = $<HTMLSelectElement>("md-block");
 const mdTableTools = $("md-table-tools");
 const textLangSel = $<HTMLSelectElement>("text-lang");
+if (EMBED_MODE) {
+  for (const lang of CODE_LANG_ORDER) {
+    const opt = document.createElement("option");
+    opt.value = lang;
+    opt.textContent = TEXT_FORMATS[lang].label;
+    textLangSel.appendChild(opt);
+  }
+}
 const textLintBtn = $<HTMLButtonElement>("text-lint");
 const textFormatBtn = $<HTMLButtonElement>("text-format");
 const textMinifyBtn = $<HTMLButtonElement>("text-minify");
@@ -300,8 +377,13 @@ const activeSheet = (): SheetHandle | null => activePaneRt().sheet;
 const activeDocx = (): DocxHandle | null => activePaneRt().docx;
 const activeMd = (): MdHandle | null => activePaneRt().md;
 const activeText = (): TextHandle | null => activePaneRt().text;
-const activeFindTarget = () =>
-  activeSheet() ?? activeDocx() ?? activeMd() ?? activeText();
+const activeFindTarget = (): FindTarget | null => {
+  const tab = getActiveTab();
+  if (tab?.doc?.kind === "web") {
+    return createWebFindTarget(tab.id);
+  }
+  return activeSheet() ?? activeDocx() ?? activeMd() ?? activeText();
+};
 const activeSel = (): [number, number, number, number] | null => activePaneRt().sel;
 const setActiveSel = (v: [number, number, number, number] | null): void => {
   activePaneRt().sel = v;
@@ -335,6 +417,7 @@ type PageyWindowApi = Window & {
   __pageyToggleFullScreen?: () => void;
   __pageyFocusWindow?: () => void;
   __pageyMenuAction?: (action: string) => void;
+  __pageyWebTabEvent?: (ev: WebTabEvent) => void;
 };
 
 function bindNativeWindowDrag(el: HTMLElement | null): void {
@@ -407,14 +490,298 @@ function baseName(p: string): string {
 
 function paneKindOf(
   tab: DocTab | null
-): "none" | "docx" | "md" | "xlsx" | "csv" | "text" {
+): "none" | "docx" | "md" | "xlsx" | "csv" | "text" | "web" {
   if (!tab?.doc) return "none";
+  if (tab.doc.kind === "web") return "web";
   if (tab.doc.kind === "docx") return "docx";
   if (tab.doc.kind === "md") return "md";
   if (tab.doc.kind === "csv") return "csv";
   if (tab.doc.kind === "text") return "text";
   return "xlsx";
 }
+
+/* ---- web tabs & online docs manager ---- */
+
+const SUPPORTED_DOWNLOAD_EXTS = new Set([
+  ".xlsx",
+  ".docx",
+  ".csv",
+  ".md",
+  ".markdown",
+  ".yaml",
+  ".yml",
+  ".json",
+  ".jsonl",
+  ".ndjson",
+  ".xml",
+  ".sql",
+  ".txt",
+]);
+
+const webFindAdapters = new Map<string, FindTarget>();
+
+function createWebFindTarget(tabId: string): FindTarget {
+  const cached = webFindAdapters.get(tabId);
+  if (cached) return cached;
+  let lastQuery = "";
+  let lastIdx = -1;
+  const target: FindTarget = {
+    find(query: string): number {
+      lastQuery = query;
+      lastIdx = -1;
+      return query ? 1000 : 0;
+    },
+    goto(nextIdx: number): void {
+      if (!lastQuery) return;
+      const backwards =
+        lastIdx >= 0 && (nextIdx - lastIdx + 1000) % 1000 > 500;
+      lastIdx = nextIdx;
+      webTabMgr.find(tabId, lastQuery, backwards);
+    },
+    replace(): number {
+      return lastQuery ? 1000 : 0;
+    },
+    replaceAll(): number {
+      return 0;
+    },
+    clear(): void {
+      lastQuery = "";
+      lastIdx = -1;
+      webTabMgr.clearFind(tabId);
+    },
+  };
+  webFindAdapters.set(tabId, target);
+  return target;
+}
+
+const pendingTitleVisitSync = new Map<string, { url: string; title: string }>();
+const titleSyncInFlight = new Set<string>();
+const lastRecordedCanonicalByTab = new Map<string, string>();
+const metaSyncTimers = new Map<string, number>();
+const lastSyncedMetaByTab = new Map<
+  string,
+  { canonicalUrl: string; title: string }
+>();
+const lastHistoryMetaByTab = new Map<
+  string,
+  { canonicalUrl: string; title: string }
+>();
+
+function seedWebTabHistoryMeta(tabId: string, canonicalUrl: string, title?: string): void {
+  const cleanTitle = title?.trim() ?? "";
+  lastHistoryMetaByTab.set(tabId, {
+    canonicalUrl,
+    title: cleanTitle && !isPlaceholderWebTitle(cleanTitle, canonicalUrl) ? cleanTitle : "",
+  });
+}
+
+function scheduleWebTabMetaSync(tabId: string): void {
+  const existing = metaSyncTimers.get(tabId);
+  if (existing !== undefined) {
+    window.clearTimeout(existing);
+  }
+  const timerId = window.setTimeout(() => {
+    metaSyncTimers.delete(tabId);
+    void flushWebTabMetaSync(tabId);
+  }, 600);
+  metaSyncTimers.set(tabId, timerId);
+}
+
+async function openExternalUrl(url: string): Promise<void> {
+  try {
+    await api.openExternal(url);
+  } catch (e) {
+    const msg = errMsg(e);
+    if (msg === "no window") {
+      window.open(url, "_blank", "noopener,noreferrer");
+      return;
+    }
+    toast(msg, "error");
+  }
+}
+
+async function flushWebTabMetaSync(tabId: string): Promise<void> {
+  if (titleSyncInFlight.has(tabId)) return;
+  titleSyncInFlight.add(tabId);
+  try {
+    while (pendingTitleVisitSync.has(tabId)) {
+      const next = pendingTitleVisitSync.get(tabId)!;
+      pendingTitleVisitSync.delete(tabId);
+      const tab = findTabById(tabId);
+      if (!tab?.web || isTransientWebUrl(next.url)) continue;
+      const norm = normalizeInputWebUrl(next.url);
+      if (!norm) continue;
+      if (tab.web.canonicalUrl !== norm.canonicalUrl) {
+        tab.web.canonicalUrl = norm.canonicalUrl;
+        if (tab.doc) tab.doc.path = norm.canonicalUrl;
+      }
+      const hasRealTitle = !isPlaceholderWebTitle(next.title, next.url);
+      const prevHist = lastHistoryMetaByTab.get(tabId);
+      const sameHistCanon = prevHist?.canonicalUrl === norm.canonicalUrl;
+      if (!sameHistCanon || (hasRealTitle && prevHist?.title !== next.title)) {
+        const histRes = await api
+          .recordWebHistory({
+            url: next.url,
+            title: hasRealTitle ? next.title : undefined,
+            updateTitleOnly: sameHistCanon,
+          })
+          .catch(() => null);
+        if (histRes) {
+          lastHistoryMetaByTab.set(tabId, {
+            canonicalUrl: histRes.entry?.canonicalUrl ?? norm.canonicalUrl,
+            title: hasRealTitle
+              ? next.title
+              : sameHistCanon
+                ? (prevHist?.title ?? "")
+                : "",
+          });
+        }
+      }
+
+      // Only update titles for links already in the curated online-docs library.
+      // Navigating away within a tab never implicitly creates new library entries.
+      const existingLibItem = store.webDocs.items.find(
+        (it) => it.canonicalUrl === norm.canonicalUrl
+      );
+      if (!existingLibItem) {
+        const hadDocBinding =
+          Boolean(tab.web.docId) || lastRecordedCanonicalByTab.has(tabId);
+        tab.web.docId = undefined;
+        lastRecordedCanonicalByTab.delete(tabId);
+        lastSyncedMetaByTab.delete(tabId);
+        if (hadDocBinding) {
+          webTabMgr.refreshTabChrome(tabId);
+        }
+        continue;
+      }
+
+      tab.web.docId = existingLibItem.id;
+      lastRecordedCanonicalByTab.set(tabId, existingLibItem.canonicalUrl);
+      const lastSynced = lastSyncedMetaByTab.get(tabId);
+      if (
+        !hasRealTitle ||
+        existingLibItem.title === next.title ||
+        (lastSynced?.canonicalUrl === existingLibItem.canonicalUrl &&
+          lastSynced.title === next.title)
+      ) {
+        webTabMgr.refreshTabChrome(tabId);
+        continue;
+      }
+
+      const res = await api
+        .visitWebDoc({
+          url: next.url,
+          title: next.title,
+          updateTitleOnly: true,
+        })
+        .catch(() => null);
+      if (!res) continue;
+      if (res.item) {
+        if (tab.web) tab.web.docId = res.item.id;
+        lastRecordedCanonicalByTab.set(tabId, res.item.canonicalUrl);
+      }
+      lastSyncedMetaByTab.set(tabId, {
+        canonicalUrl: res.item?.canonicalUrl ?? existingLibItem.canonicalUrl,
+        title: next.title,
+      });
+      store.webDocs = res.library;
+      renderWebDocsSidebar();
+      webTabMgr.refreshTabChrome(tabId);
+      refreshOpenWelcomes();
+    }
+  } finally {
+    titleSyncInFlight.delete(tabId);
+  }
+}
+
+const webTabMgr = createWebTabManager({
+  getTabById: (tabId) => findTabById(tabId),
+  getLibrary: () => store.webDocs,
+  onOpenCategorize: (tab) => {
+    void openCategorizeForWebTab(tab);
+  },
+  onCopyUrl: (url) => {
+    api
+      .setClipboard(url)
+      .then(() => toast("已复制链接", "success"))
+      .catch((e) => toast(errMsg(e), "error"));
+  },
+  onOpenExternal: (url) => {
+    void openExternalUrl(url);
+  },
+  onLoadError: (_tabId, msg) => {
+    toast(`页面加载失败：${msg}`, "error");
+  },
+  onTabLoadingChange: (tabId, loading) => {
+    for (const el of docTabsEl.querySelectorAll<HTMLElement>(".doc-tab")) {
+      if (el.dataset.tabId === tabId) {
+        el.classList.toggle("is-loading", loading);
+      }
+    }
+  },
+  onTabMetaChange: (tabId, meta) => {
+    const tab = findTabById(tabId);
+    if (!tab?.web || !tab.doc || tab.doc.kind !== "web") return;
+    const prevName = tab.doc.name;
+    const prevProvider = tab.web.provider;
+    if (meta.url) {
+      tab.web.url = meta.url;
+      tab.web.provider = detectWebProvider(meta.url);
+    }
+    const cleanTitle = meta.title.trim();
+    if (cleanTitle && !isPlaceholderWebTitle(cleanTitle, tab.web.url)) {
+      tab.web.title = cleanTitle;
+      tab.doc.name = cleanTitle;
+    }
+    if (tab.doc.name !== prevName || tab.web.provider !== prevProvider) {
+      renderDocTabs();
+      if (tabId === store.activeTabId) refreshTitle();
+      const rt = findPaneRtByTabId(tabId);
+      if (rt && isSplit()) renderPaneHeader(rt, tab, true);
+    }
+    if (!isTransientWebUrl(tab.web.url)) {
+      pendingTitleVisitSync.set(tabId, {
+        url: tab.web.url,
+        title: tab.web.title,
+      });
+      scheduleWebTabMetaSync(tabId);
+    }
+  },
+  onOpenNewWebTab: (url) => {
+    void openWebUrl(url, { recordToLibrary: false });
+  },
+  onFocusTab: (tabId) => {
+    const paneIdx = findPaneByTabId(tabId);
+    if (paneIdx !== null && isSplit() && store.activePane !== paneIdx) {
+      focusPane(paneIdx);
+    }
+  },
+  onDownloadFinished: (path, filename) => {
+    const ext = extOf(filename || path);
+    if (SUPPORTED_DOWNLOAD_EXTS.has(ext)) {
+      void (async () => {
+        try {
+          const doc = await api.open(path);
+          openDocInTab(doc);
+          void refreshPrefs();
+          toast(`已下载并打开 ${filename}`, "success");
+        } catch {
+          toast(`已下载到 ${filename}`, "info");
+        }
+      })();
+    } else {
+      toast(`已下载到 ${filename}`, "info");
+    }
+  },
+});
+
+setOverlayChangeListener((open) => {
+  webTabMgr.setSuspendedReason("overlay", open);
+});
+
+(window as PageyWindowApi).__pageyWebTabEvent = (ev: WebTabEvent) => {
+  webTabMgr.handleNativeEvent(ev);
+};
 
 /* ---- tab drag & split resizer ---- */
 
@@ -430,6 +797,9 @@ const tabDrag = createTabDragController(
     },
     onSplit: (tabId, side) => {
       splitIntoPane(tabId, side);
+    },
+    onDragStateChange: (active) => {
+      webTabMgr.setSuspendedReason("tab-drag", active);
     },
   }
 );
@@ -483,12 +853,14 @@ function stopSplitResize(): void {
   window.removeEventListener("pointercancel", stopSplitResize);
   window.removeEventListener("blur", stopSplitResize);
   fitAllMountedSheets();
+  webTabMgr.setSuspendedReason("resizer", false);
 }
 
 function startSplitResize(e: PointerEvent): void {
   if (e.button !== 0 || !isSplit()) return;
   e.preventDefault();
   resizingSplit = true;
+  webTabMgr.setSuspendedReason("resizer", true);
   splitMainRect = main.getBoundingClientRect();
   splitPendingClientX = e.clientX;
   splitResizer.classList.add("dragging");
@@ -586,7 +958,7 @@ function scheduleFloatingToolbarClamp(): void {
 }
 
 function syncToolbarClampLayout(): void {
-  const next = `${document.body.dataset.kind ?? ""}|${document.body.dataset.split ?? ""}|${document.body.dataset.outline ?? ""}`;
+  const next = `${document.body.dataset.kind ?? ""}|${document.body.dataset.split ?? ""}|${document.body.dataset.outline ?? ""}|${document.body.dataset.folderSidebar ?? ""}|${document.body.dataset.sidebarSide ?? ""}`;
   if (next !== lastToolbarClampLayout) {
     lastToolbarClampLayout = next;
     scheduleFloatingToolbarClamp();
@@ -797,14 +1169,21 @@ function toggleMdBgPopover(): void {
   });
 }
 
-async function revealFile(path?: string): Promise<void> {
+async function revealFile(path?: string, allowDir = false): Promise<void> {
+  if (path === undefined && store.doc?.kind === "web") {
+    const url = getActiveTab()?.web?.url || store.doc.path;
+    if (url) {
+      await openExternalUrl(url);
+    }
+    return;
+  }
   const target = (path ?? store.doc?.path ?? "").trim();
   if (!target) {
     toast("当前文档尚未保存到本地", "info");
     return;
   }
   try {
-    await api.reveal(target);
+    await api.reveal(target, allowDir);
   } catch (e) {
     toast(errMsg(e), "error");
   }
@@ -975,6 +1354,8 @@ function startInlineRename(): void {
       syncRenamedTextLang(targetTab, targetDoc, prevName, res.name);
       syncSavedMdImageContext(targetTab, targetDoc);
       refreshRenamedDocChrome(targetTab);
+      syncFolderSidebarTabs();
+      maybeRefreshFolderForPath(res.path);
       void refreshPrefs();
       toast(`已重命名为 ${res.name}`, "success");
     } catch (e) {
@@ -1121,8 +1502,9 @@ function syncCustomFontStylesheet(families: string[]): void {
     existing?.remove();
     return;
   }
-  const href =
-    "/api/font-css?" + families.map((f) => "family=" + encodeURIComponent(f)).join("&");
+  const href = api.apiUrl(
+    "/api/font-css?" + families.map((f) => "family=" + encodeURIComponent(f)).join("&")
+  );
   if (existing) {
     if (existing.getAttribute("href") !== href) existing.href = href;
     return;
@@ -1215,6 +1597,7 @@ function updateAppearancePrefs(
     mdWidth?: number;
     bgOpacity?: number;
     bgImageOpacity?: number;
+    webHistoryRetentionDays?: 3 | 7;
   },
   persist: boolean
 ): void {
@@ -1230,6 +1613,9 @@ function updateAppearancePrefs(
   }
   if (patch.bgImageOpacity !== undefined) {
     store.prefs.bgImageOpacity = patch.bgImageOpacity;
+  }
+  if (patch.webHistoryRetentionDays !== undefined) {
+    store.prefs.webHistoryRetentionDays = patch.webHistoryRetentionDays;
   }
   applyAppearance(store.prefs);
   if (persist) {
@@ -1285,12 +1671,14 @@ function applyZoom(pct: number, persist = false): void {
   document.documentElement.style.setProperty("--sheet-zoom", factor);
   document.documentElement.style.setProperty("--doc-zoom", factor);
   zoomResetBtn.textContent = `${clamped}%`;
+  webTabMgr.setZoom(clamped);
   if (persist) {
     api.setPrefs({ zoom: clamped }).then((p) => (store.prefs = p)).catch(() => {});
   }
   requestAnimationFrame(() => {
     fitAllMountedSheets();
     relayoutMermaidDiagrams();
+    webTabMgr.syncAllBounds();
   });
 }
 
@@ -1361,6 +1749,13 @@ function refreshTitle(): void {
       docBadge.className = `doc-badge tip-left ${textLang}`;
       docBadge.innerHTML = ICONS.codeFile;
       docBadge.dataset.tip = TEXT_FORMATS[textLang].tip;
+    } else if (kind === "web") {
+      const prov = tab?.web?.provider ?? "web";
+      const provMeta = WEB_PROVIDERS[prov] ?? WEB_PROVIDERS.web;
+      docBadge.className = "doc-badge tip-left web";
+      docBadge.innerHTML = ICONS.globe;
+      docBadge.dataset.tip =
+        provMeta.label === "网页" ? "网页" : `${provMeta.label}网页`;
     } else {
       const bKind = store.doc ? badgeKind(kind, n) : "none";
       docBadge.className =
@@ -1385,7 +1780,15 @@ function refreshTitle(): void {
   }
   if (!prev || prev.winTitle !== winTitle) {
     document.title = winTitle;
-    api.setTitle(winTitle).catch(() => {});
+    if (!EMBED_MODE) {
+      api.setTitle(winTitle).catch(() => {});
+    }
+  }
+  if (
+    EMBED_MODE &&
+    (!prev || prev.dirty !== dirty || prev.path !== path || prev.name !== n)
+  ) {
+    postToParent({ type: "pagey:dirty", dirty, path, name: n });
   }
   lastTitleState = { winTitle, name: n, path, dirty, kind, textLang };
 }
@@ -1400,6 +1803,7 @@ function markTabDirty(tab: DocTab, paneIdx?: 0 | 1): void {
       if (idx !== null) renderPaneHeader(panesRt[idx], tab, true);
     }
     renderDocTabs();
+    syncFolderSidebarTabs();
   }
 }
 
@@ -2104,6 +2508,791 @@ function setOutlineOpen(open: boolean): void {
   syncToolbarClampLayout();
 }
 
+/* ---- folder & online docs sidebar ---- */
+
+folderSidebarEl.innerHTML = "";
+const sbModeSwitchEl = document.createElement("div");
+sbModeSwitchEl.className = "sb-mode-switch";
+
+const sbModeFolderBtn = document.createElement("button");
+sbModeFolderBtn.type = "button";
+sbModeFolderBtn.className = "sb-mode-btn is-active";
+sbModeFolderBtn.textContent = "本地目录";
+
+const sbModeWebBtn = document.createElement("button");
+sbModeWebBtn.type = "button";
+sbModeWebBtn.className = "sb-mode-btn";
+sbModeWebBtn.textContent = "网页";
+
+const sbModeActionsEl = document.createElement("div");
+sbModeActionsEl.className = "sb-mode-actions";
+
+const sbWebSideBtn = document.createElement("button");
+sbWebSideBtn.type = "button";
+sbWebSideBtn.className = "fs-icon-btn";
+sbWebSideBtn.innerHTML = ICONS.sidebarRight;
+sbWebSideBtn.title = "移至右侧";
+sbWebSideBtn.dataset.tip = "移至右侧";
+sbWebSideBtn.onclick = () => toggleFolderSidebarSide();
+
+const sbWebCloseBtn = document.createElement("button");
+sbWebCloseBtn.type = "button";
+sbWebCloseBtn.className = "fs-icon-btn";
+sbWebCloseBtn.innerHTML = ICONS.close;
+sbWebCloseBtn.title = "收起侧边栏 (⌘\\)";
+sbWebCloseBtn.dataset.tip = "收起侧边栏 (⌘\\)";
+sbWebCloseBtn.onclick = () => {
+  store.folderSidebarOpen = false;
+  applySidebarLayout();
+};
+sbModeActionsEl.append(sbWebSideBtn, sbWebCloseBtn);
+
+sbModeSwitchEl.append(sbModeFolderBtn, sbModeWebBtn, sbModeActionsEl);
+
+const sbFolderPaneEl = document.createElement("div");
+sbFolderPaneEl.className = "sb-pane";
+const sbWebPaneEl = document.createElement("div");
+sbWebPaneEl.className = "sb-pane hidden";
+
+folderSidebarEl.append(sbModeSwitchEl, sbFolderPaneEl, sbWebPaneEl);
+
+sbModeFolderBtn.onclick = () => setSidebarMode("folder");
+sbModeWebBtn.onclick = () => setSidebarMode("web");
+
+let sidebarLayoutRaf = 0;
+
+function scheduleSidebarLayoutRefresh(): void {
+  if (sidebarLayoutRaf !== 0) return;
+  sidebarLayoutRaf = requestAnimationFrame(() => {
+    sidebarLayoutRaf = 0;
+    fitAllMountedSheets();
+    relayoutMermaidDiagrams();
+    toolbarDock.refresh();
+    webTabMgr.syncAllBounds();
+  });
+}
+
+function getSidebarSide(): SidebarSide {
+  return store.prefs.sidebarSide === "right" ? "right" : "left";
+}
+
+function getSidebarWidth(): number {
+  return clampSidebarWidth(store.prefs.sidebarWidth ?? DEFAULT_SIDEBAR_WIDTH);
+}
+
+function setSidebarMode(mode: "folder" | "web"): void {
+  store.sidebarMode = mode;
+  if (mode === "web") {
+    void refreshWebDocs();
+  }
+  applySidebarLayout();
+}
+
+function applySidebarLayout(): void {
+  const open = store.folderSidebarOpen;
+  const side = getSidebarSide();
+  const width = getSidebarWidth();
+  const mode = store.sidebarMode;
+  folderSidebar.setSide(side);
+  folderSidebar.setWidth(width);
+  folderSidebar.setOpen(open);
+  folderSidebarEl.dataset.side = side;
+  folderSidebarEl.classList.toggle("hidden", !open);
+  folderResizerEl.classList.toggle("hidden", !open);
+  sbFolderPaneEl.classList.toggle("hidden", !open || mode !== "folder");
+  sbWebPaneEl.classList.toggle("hidden", !open || mode !== "web");
+  sbModeFolderBtn.classList.toggle("is-active", mode === "folder");
+  sbModeWebBtn.classList.toggle("is-active", mode === "web");
+  sbModeActionsEl.classList.toggle("hidden", mode !== "web");
+  const sideTip = side === "left" ? "移至右侧" : "移至左侧";
+  sbWebSideBtn.innerHTML = side === "left" ? ICONS.sidebarRight : ICONS.sidebarLeft;
+  sbWebSideBtn.title = sideTip;
+  sbWebSideBtn.dataset.tip = sideTip;
+  document.body.dataset.folderSidebar = open ? "1" : "0";
+  document.body.dataset.sidebarSide = side;
+  document.body.dataset.sidebarMode = mode;
+  btnFolderSidebar.classList.toggle("active", open);
+  btnFolderSidebar.setAttribute("aria-expanded", String(open));
+  syncToolbarClampLayout();
+  scheduleSidebarLayoutRefresh();
+}
+
+function syncFolderSidebarTabs(): void {
+  const openPaths = new Set<string>();
+  const dirtyPaths = new Set<string>();
+  for (const t of store.tabs) {
+    if (t.doc?.kind === "web") continue;
+    const p = t.doc?.path;
+    if (!p) continue;
+    openPaths.add(p);
+    if (t.dirty) dirtyPaths.add(p);
+  }
+  folderSidebar.syncTabs({
+    activePath: store.doc?.kind === "web" ? null : store.doc?.path || null,
+    openPaths,
+    dirtyPaths,
+  });
+  const activeTab = getActiveTab();
+  webDocsSidebar.setActiveUrl(
+    activeTab?.doc?.kind === "web"
+      ? (activeTab.web?.canonicalUrl ?? activeTab.doc.path)
+      : null
+  );
+}
+
+function isPathInsideFolder(filePath: string, folderPath: string): boolean {
+  if (!filePath || !folderPath) return false;
+  const cleanDir = folderPath.endsWith("/") ? folderPath.slice(0, -1) : folderPath;
+  return filePath === cleanDir || filePath.startsWith(cleanDir + "/");
+}
+
+function maybeRefreshFolderForPath(filePath: string): void {
+  if (store.folder && isPathInsideFolder(filePath, store.folder.path)) {
+    void refreshCurrentFolder(true);
+  }
+}
+
+async function openFolderDialog(): Promise<void> {
+  try {
+    const r = await api.dialogOpenFolder();
+    if ("cancelled" in r) return;
+    store.folder = r;
+    store.sidebarMode = "folder";
+    store.folderSidebarOpen = true;
+    await refreshPrefs();
+    folderSidebar.setListing(r, store.prefs.recentFolders);
+    syncFolderSidebarTabs();
+    applySidebarLayout();
+  } catch (e) {
+    toast(errMsg(e), "error");
+  }
+}
+
+async function openFolderPath(path: string): Promise<void> {
+  try {
+    const listing = await api.listFolder(path, true);
+    store.folder = listing;
+    store.sidebarMode = "folder";
+    store.folderSidebarOpen = true;
+    await refreshPrefs();
+    folderSidebar.setListing(listing, store.prefs.recentFolders);
+    syncFolderSidebarTabs();
+    applySidebarLayout();
+  } catch (e) {
+    toast(errMsg(e), "error");
+    void refreshPrefs();
+  }
+}
+
+async function refreshCurrentFolder(silent = false): Promise<void> {
+  if (!store.folder) return;
+  try {
+    const listing = await api.listFolder(store.folder.path, false);
+    store.folder = listing;
+    folderSidebar.setListing(listing, store.prefs.recentFolders);
+    syncFolderSidebarTabs();
+  } catch (e) {
+    if (!silent) toast(errMsg(e), "error");
+  }
+}
+
+function closeCurrentFolder(): void {
+  store.folder = null;
+  store.folderSidebarOpen = false;
+  folderSidebar.setListing(null, store.prefs.recentFolders);
+  applySidebarLayout();
+}
+
+function toggleFolderSidebar(): void {
+  store.folderSidebarOpen = !store.folderSidebarOpen;
+  if (store.folderSidebarOpen && store.sidebarMode === "web") {
+    void refreshWebDocs();
+  }
+  applySidebarLayout();
+}
+
+function toggleWebSidebar(): void {
+  if (store.folderSidebarOpen && store.sidebarMode === "web") {
+    store.folderSidebarOpen = false;
+    applySidebarLayout();
+    return;
+  }
+  store.sidebarMode = "web";
+  store.folderSidebarOpen = true;
+  void refreshWebDocs();
+  applySidebarLayout();
+  requestAnimationFrame(() => webDocsSidebar.focusSearch());
+}
+
+function toggleFolderSidebarSide(): void {
+  const next: SidebarSide = getSidebarSide() === "right" ? "left" : "right";
+  store.prefs.sidebarSide = next;
+  applySidebarLayout();
+  api
+    .setPrefs({ sidebarSide: next })
+    .then((p) => {
+      store.prefs = p;
+    })
+    .catch((e) => toast(errMsg(e), "error"));
+}
+
+async function openFileFromSidebar(path: string, inSplit = false): Promise<void> {
+  if (!inSplit) {
+    await openRecentFile(path);
+    return;
+  }
+  const hasRealTab = store.tabs.some((t) => t.doc !== null);
+  if (!hasRealTab) {
+    await openRecentFile(path);
+    return;
+  }
+  let target = findTabByPath(path);
+  if (!target) {
+    try {
+      const doc = await api.open(path);
+      openDocInTab(doc);
+      target = findTabByPath(path);
+      void refreshPrefs();
+    } catch (e) {
+      toast(errMsg(e), "error");
+      return;
+    }
+  }
+  if (target && store.tabs.length >= 2) {
+    splitIntoPane(target.id, "right");
+  }
+}
+
+const folderSidebar = createFolderSidebar({
+  sidebarEl: sbFolderPaneEl,
+  resizerEl: folderResizerEl,
+  workspaceEl,
+  onOpenFile: (path, inSplit) => void openFileFromSidebar(path, inSplit),
+  onOpenFolderDialog: () => void openFolderDialog(),
+  onSelectRecentFolder: (path) => void openFolderPath(path),
+  onRefresh: () => void refreshCurrentFolder(),
+  onCloseFolder: () => closeCurrentFolder(),
+  onCloseSidebar: () => {
+    store.folderSidebarOpen = false;
+    applySidebarLayout();
+  },
+  onToggleSide: () => toggleFolderSidebarSide(),
+  onReveal: (path, isDir) => void revealFile(path, isDir),
+  onCopyPath: (path, isDir) => {
+    api
+      .setClipboard(path)
+      .then(() => toast(isDir ? "已复制文件夹路径" : "已复制文件路径", "success"))
+      .catch((err) => toast(errMsg(err), "error"));
+  },
+  onResizeEnd: (width) => {
+    webTabMgr.setSuspendedReason("resizer", false);
+    const clamped = clampSidebarWidth(width);
+    store.prefs.sidebarWidth = clamped;
+    scheduleSidebarLayoutRefresh();
+    api
+      .setPrefs({ sidebarWidth: clamped })
+      .then((p) => {
+        store.prefs = p;
+      })
+      .catch((e) => toast(errMsg(e), "error"));
+  },
+  onLayoutChange: () => {
+    webTabMgr.syncAllBounds();
+  },
+});
+
+folderResizerEl.addEventListener("pointerdown", () => {
+  webTabMgr.setSuspendedReason("resizer", true);
+});
+const endFolderResizerSuspend = (): void => {
+  webTabMgr.setSuspendedReason("resizer", false);
+};
+window.addEventListener("pointerup", endFolderResizerSuspend);
+window.addEventListener("pointercancel", endFolderResizerSuspend);
+window.addEventListener("blur", endFolderResizerSuspend);
+
+function renderWebDocsSidebar(): void {
+  const activeTab = getActiveTab();
+  const activeUrl =
+    activeTab?.doc?.kind === "web"
+      ? (activeTab.web?.canonicalUrl ?? activeTab.doc.path)
+      : null;
+  webDocsSidebar.render(store.webDocs, activeUrl);
+}
+
+function refreshAllWebChrome(): void {
+  renderWebDocsSidebar();
+  refreshOpenWelcomes();
+  for (const t of store.tabs) {
+    if (t.doc?.kind === "web") {
+      webTabMgr.refreshTabChrome(t.id);
+    }
+  }
+}
+
+async function refreshWebDocs(): Promise<void> {
+  try {
+    store.webDocs = await api.getWebDocs();
+    refreshAllWebChrome();
+  } catch {
+    /* ignore */
+  }
+}
+
+async function openWebUrl(
+  rawUrl: string,
+  opts?: {
+    groupId?: string;
+    groupName?: string;
+    tags?: string[];
+    note?: string;
+    title?: string;
+    inSplit?: boolean;
+    recordToLibrary?: boolean;
+  }
+): Promise<void> {
+  const norm = normalizeInputWebUrl(rawUrl);
+  if (!norm) {
+    toast("请输入有效的 http:// 或 https:// 网址", "error");
+    return;
+  }
+
+  const transient = isTransientWebUrl(norm.url);
+  const cachedItem = !transient
+    ? (store.webDocs.items.find(
+        (it) => it.canonicalUrl === norm.canonicalUrl
+      ) ?? null)
+    : null;
+
+  if (!transient) {
+    void api
+      .recordWebHistory({
+        url: norm.url,
+        title:
+          (cachedItem && !isPlaceholderWebTitle(cachedItem.title, norm.url)
+            ? cachedItem.title
+            : opts?.title) || undefined,
+      })
+      .catch(() => {});
+  }
+
+  const canonical = cachedItem?.canonicalUrl ?? norm.canonicalUrl;
+  const existing = findTabByWebUrl(canonical);
+  let targetTabId = "";
+
+  if (existing) {
+    targetTabId = existing.id;
+    if (cachedItem) {
+      lastRecordedCanonicalByTab.set(existing.id, canonical);
+      lastSyncedMetaByTab.set(existing.id, {
+        canonicalUrl: canonical,
+        title: cachedItem.title || "",
+      });
+    }
+    seedWebTabHistoryMeta(existing.id, canonical, opts?.title ?? cachedItem?.title);
+    if (opts?.inSplit && store.tabs.length >= 2) {
+      splitIntoPane(existing.id, "right");
+    } else {
+      const cur = getActiveTab();
+      switchDocTab(existing.id);
+      if (cur && cur.doc === null && cur.id !== existing.id) {
+        removeTab(cur.id);
+        reconcilePanes();
+      }
+    }
+  } else {
+    if (tabsCollapsed) setTabsCollapsed(false, true);
+    const title =
+      (cachedItem && displayWebDocTitle(cachedItem)) ||
+      opts?.title?.trim() ||
+      formatWebUrlHost(norm.url) ||
+      norm.url;
+
+    const webState: WebTabState = {
+      url: norm.url,
+      canonicalUrl: canonical,
+      title,
+      provider: cachedItem?.provider ?? detectWebProvider(norm.url),
+      loading: true,
+      committed: false,
+      progress: 0.12,
+      canGoBack: false,
+      canGoForward: false,
+      docId: cachedItem?.id,
+    };
+
+    if (opts?.inSplit && store.tabs.some((t) => t.doc !== null)) {
+      if (fxDirty) commitFx();
+      resetFxEditState();
+      cancelPainters();
+      closePopovers();
+      findBar.close();
+      snapshotPane(activePaneRt());
+      const tab = createWebTab(webState);
+      targetTabId = tab.id;
+      if (cachedItem) {
+        lastRecordedCanonicalByTab.set(tab.id, canonical);
+        lastSyncedMetaByTab.set(tab.id, {
+          canonicalUrl: canonical,
+          title: cachedItem.title || "",
+        });
+      }
+      seedWebTabHistoryMeta(tab.id, canonical, title);
+      document.body.dataset.hasTabs = "1";
+      splitIntoPane(tab.id, "right");
+    } else {
+      const cur = getActiveTab();
+      if (cur && cur.doc === null) {
+        closePopovers();
+        findBar.close();
+        replaceTabWithWeb(cur.id, webState);
+        targetTabId = cur.id;
+        if (cachedItem) {
+          lastRecordedCanonicalByTab.set(cur.id, canonical);
+          lastSyncedMetaByTab.set(cur.id, {
+            canonicalUrl: canonical,
+            title: cachedItem.title || "",
+          });
+        }
+        seedWebTabHistoryMeta(cur.id, canonical, title);
+        document.body.dataset.hasTabs = "1";
+        reconcilePanes();
+      } else {
+        if (fxDirty) commitFx();
+        resetFxEditState();
+        cancelPainters();
+        closePopovers();
+        findBar.close();
+        snapshotPane(activePaneRt());
+        const tab = createWebTab(webState);
+        targetTabId = tab.id;
+        if (cachedItem) {
+          lastRecordedCanonicalByTab.set(tab.id, canonical);
+          lastSyncedMetaByTab.set(tab.id, {
+            canonicalUrl: canonical,
+            title: cachedItem.title || "",
+          });
+        }
+        seedWebTabHistoryMeta(tab.id, canonical, title);
+        setActiveTabId(tab.id);
+        document.body.dataset.hasTabs = "1";
+        reconcilePanes();
+      }
+    }
+  }
+
+  if (!transient && opts?.recordToLibrary !== false) {
+    void api
+      .visitWebDoc({
+        url: norm.url,
+        title: opts?.title,
+        groupId: opts?.groupId,
+        groupName: opts?.groupName,
+        tags: opts?.tags,
+        note: opts?.note,
+      })
+      .then((res) => {
+        store.webDocs = res.library;
+        if (res.item) {
+          const liveTab = findTabById(targetTabId);
+          if (liveTab?.web && liveTab.web.canonicalUrl === canonical) {
+            liveTab.web.docId = res.item.id;
+            lastRecordedCanonicalByTab.set(targetTabId, res.item.canonicalUrl);
+            lastSyncedMetaByTab.set(targetTabId, {
+              canonicalUrl: res.item.canonicalUrl,
+              title: res.item.title || "",
+            });
+            const nextTitle = displayWebDocTitle(res.item);
+            if (
+              nextTitle &&
+              !isPlaceholderWebTitle(nextTitle, liveTab.web.url) &&
+              isPlaceholderWebTitle(liveTab.web.title, liveTab.web.url)
+            ) {
+              liveTab.web.title = nextTitle;
+              if (liveTab.doc) liveTab.doc.name = nextTitle;
+              renderDocTabs();
+              if (targetTabId === store.activeTabId) refreshTitle();
+              const rt = findPaneRtByTabId(targetTabId);
+              if (rt && isSplit()) renderPaneHeader(rt, liveTab, true);
+            }
+          }
+        }
+        refreshAllWebChrome();
+      })
+      .catch(() => {
+        /* still allow opening even if library persistence fails */
+      });
+  }
+}
+
+async function openWebUrlDialog(initialUrl?: string): Promise<void> {
+  closePopovers();
+  let prefill = initialUrl;
+  if (!prefill) {
+    try {
+      const clip = await api.getClipboard();
+      const candidate = clip.text.trim();
+      if (
+        candidate &&
+        !/\s/.test(candidate) &&
+        /^https?:\/\//i.test(candidate) &&
+        normalizeInputWebUrl(candidate)
+      ) {
+        prefill = candidate;
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  void refreshWebDocs();
+  openWebUrlModal({
+    library: store.webDocs,
+    initialUrl: prefill,
+    onOpen: (req) => {
+      void openWebUrl(req.url, {
+        groupId: req.groupId,
+        groupName: req.groupName,
+        tags: req.tags,
+        note: req.note,
+      });
+    },
+    onCreateGroup: async (name, color) => {
+      try {
+        const res = await api.createWebDocGroup({ name, color });
+        store.webDocs = res.library;
+        refreshAllWebChrome();
+        return res.group;
+      } catch (e) {
+        toast(errMsg(e), "error");
+        return null;
+      }
+    },
+  });
+}
+
+function openEditWebDocModal(item: WebDocItem): void {
+  openWebDocEditModal({
+    item,
+    library: store.webDocs,
+    onSave: async (patch) => {
+      try {
+        const res = await api.updateWebDoc(patch);
+        store.webDocs = res.library;
+        refreshAllWebChrome();
+        toast("已更新网页归类", "success");
+      } catch (e) {
+        toast(errMsg(e), "error");
+      }
+    },
+    onCreateGroup: async (name, color) => {
+      try {
+        const res = await api.createWebDocGroup({ name, color });
+        store.webDocs = res.library;
+        refreshAllWebChrome();
+        return res.group;
+      } catch (e) {
+        toast(errMsg(e), "error");
+        return null;
+      }
+    },
+  });
+}
+
+async function openWebHistoryDialog(): Promise<void> {
+  closePopovers();
+  let snapshot: api.WebHistorySnapshot;
+  try {
+    snapshot = await api.getWebHistory();
+  } catch (e) {
+    toast(errMsg(e), "error");
+    return;
+  }
+  openWebHistoryModal({
+    snapshot,
+    bookmarkedUrls: new Set(
+      store.webDocs.items.map((it) => it.canonicalUrl)
+    ),
+    onOpenUrl: (url, opts) => {
+      void openWebUrl(url, {
+        recordToLibrary: false,
+        inSplit: opts?.inSplit,
+        title: opts?.title,
+      });
+    },
+    onBookmark: (entry) => {
+      const existing = store.webDocs.items.find(
+        (it) => it.canonicalUrl === entry.canonicalUrl
+      );
+      if (existing) {
+        openEditWebDocModal(existing);
+        return;
+      }
+      void (async () => {
+        try {
+          const res = await api.visitWebDoc({
+            url: entry.url,
+            title: isPlaceholderWebTitle(entry.title, entry.url)
+              ? undefined
+              : entry.title,
+          });
+          store.webDocs = res.library;
+          refreshAllWebChrome();
+          if (res.item) {
+            openEditWebDocModal(res.item);
+          }
+        } catch (e) {
+          toast(errMsg(e), "error");
+        }
+      })();
+    },
+    onCopyUrl: (url) => {
+      api
+        .setClipboard(url)
+        .then(() => toast("已复制链接", "success"))
+        .catch((e) => toast(errMsg(e), "error"));
+    },
+    onChangeRetention: async (days) => {
+      const p = await api.setPrefs({ webHistoryRetentionDays: days });
+      store.prefs = p;
+      return await api.getWebHistory();
+    },
+    onDeleteEntry: (entry) => api.deleteWebHistory({ id: entry.id }),
+    onClearDay: (day) => api.deleteWebHistory({ day }),
+    onClearAll: () => api.deleteWebHistory({ all: true }),
+  });
+}
+
+async function openCategorizeForWebTab(tab: DocTab): Promise<void> {
+  const web = tab.web;
+  if (!web) return;
+  let item =
+    (web.docId && store.webDocs.items.find((it) => it.id === web.docId)) ||
+    store.webDocs.items.find(
+      (it) => it.canonicalUrl === web.canonicalUrl || it.url === web.url
+    );
+  if (!item) {
+    try {
+      const res = await api.visitWebDoc({
+        url: web.url,
+        title: isPlaceholderWebTitle(web.title, web.url) ? undefined : web.title,
+      });
+      if (!res.item) {
+        toast("当前页面无法归类（可能是登录跳转页）", "info");
+        return;
+      }
+      item = res.item;
+      web.docId = item.id;
+      lastRecordedCanonicalByTab.set(tab.id, item.canonicalUrl);
+      lastSyncedMetaByTab.set(tab.id, {
+        canonicalUrl: item.canonicalUrl,
+        title: item.title || "",
+      });
+      store.webDocs = res.library;
+      refreshAllWebChrome();
+    } catch (e) {
+      toast(errMsg(e), "error");
+      return;
+    }
+  }
+  openEditWebDocModal(item);
+}
+
+const webDocsSidebar = createWebDocsSidebar({
+  containerEl: sbWebPaneEl,
+  onOpenUrl: (url, opts) =>
+    void openWebUrl(url, { inSplit: opts?.inSplit, title: opts?.title }),
+  onOpenNewUrlModal: () => void openWebUrlDialog(),
+  onCreateGroup: async (name, color) => {
+    try {
+      const res = await api.createWebDocGroup({ name, color });
+      store.webDocs = res.library;
+      refreshAllWebChrome();
+      toast(`已创建分组“${res.group.name}”`, "success");
+    } catch (e) {
+      toast(errMsg(e), "error");
+    }
+  },
+  onRenameGroup: async (group, name) => {
+    try {
+      const res = await api.updateWebDocGroup({ id: group.id, name });
+      store.webDocs = res.library;
+      refreshAllWebChrome();
+    } catch (e) {
+      toast(errMsg(e), "error");
+    }
+  },
+  onRecolorGroup: async (group, color) => {
+    try {
+      const res = await api.updateWebDocGroup({ id: group.id, color });
+      store.webDocs = res.library;
+      refreshAllWebChrome();
+    } catch (e) {
+      toast(errMsg(e), "error");
+    }
+  },
+  onDeleteGroup: async (group) => {
+    const resDlg = await confirmDialog({
+      title: "删除分组",
+      message: `确定删除分组“${group.name}”吗？其中的文档记录将保留在“未归类”中。`,
+      confirmLabel: "删除",
+      cancelLabel: "取消",
+      danger: true,
+    });
+    if (resDlg !== "confirm") return;
+    try {
+      store.webDocs = await api.deleteWebDocGroup(group.id);
+      refreshAllWebChrome();
+    } catch (e) {
+      toast(errMsg(e), "error");
+    }
+  },
+  onEditItem: (item) => openEditWebDocModal(item),
+  onTogglePin: async (item) => {
+    try {
+      const res = await api.updateWebDoc({ id: item.id, pinned: !item.pinned });
+      store.webDocs = res.library;
+      refreshAllWebChrome();
+    } catch (e) {
+      toast(errMsg(e), "error");
+    }
+  },
+  onDeleteItem: async (item) => {
+    try {
+      store.webDocs = await api.deleteWebDoc({ id: item.id });
+      refreshAllWebChrome();
+    } catch (e) {
+      toast(errMsg(e), "error");
+    }
+  },
+  onClearHistory: async () => {
+    const resDlg = await confirmDialog({
+      title: "清空未归类历史",
+      message: "仅清理未分组、未置顶、无标签且无备注的浏览留痕，已归类文档会完整保留。",
+      confirmLabel: "清空",
+      cancelLabel: "取消",
+      danger: true,
+    });
+    if (resDlg !== "confirm") return;
+    try {
+      store.webDocs = await api.deleteWebDoc({ clearHistory: true });
+      refreshAllWebChrome();
+      toast("已清空未归类浏览历史", "info");
+    } catch (e) {
+      toast(errMsg(e), "error");
+    }
+  },
+  onCopyUrl: (url) => {
+    api
+      .setClipboard(url)
+      .then(() => toast("已复制链接", "success"))
+      .catch((e) => toast(errMsg(e), "error"));
+  },
+  onOpenExternal: (url) => {
+    void openExternalUrl(url);
+  },
+  onRefresh: () => refreshWebDocs(),
+});
+
 /* ---- sheet tabs ---- */
 
 function renderSheetTabs(rt: PaneRuntime, tab: DocTab): void {
@@ -2423,6 +3612,7 @@ function snapshotAllMounted(): void {
 
 function teardownPane(rt: PaneRuntime, opts?: { skipSync?: boolean }): void {
   if (rt.idx === store.activePane) cancelPainters();
+  webTabMgr.unmount(rt.idx);
   if (rt.sheet) {
     rt.sheet.destroy(opts);
     rt.sheet = null;
@@ -2471,24 +3661,77 @@ function renderWelcomeInto(container: HTMLElement, paneIdx: 0 | 1): void {
   };
   renderWelcome(container, {
     recent: store.prefs.recent,
+    recentFolders: store.prefs.recentFolders,
+    webDocs: store.webDocs.items,
+    webGroups: store.webDocs.groups,
     onOpen: () => {
       focusIfSplit();
       void openDialog();
+    },
+    onOpenFolder: () => {
+      focusIfSplit();
+      void openFolderDialog();
+    },
+    onOpenWebUrl: () => {
+      focusIfSplit();
+      void openWebUrlDialog();
+    },
+    onOpenWebSidebar: () => {
+      focusIfSplit();
+      store.sidebarMode = "web";
+      store.folderSidebarOpen = true;
+      void refreshWebDocs();
+      applySidebarLayout();
+      requestAnimationFrame(() => webDocsSidebar.focusSearch());
     },
     onNew: () => openNewDocPicker(paneIdx),
     onOpenRecent: (path) => {
       focusIfSplit();
       void openRecentFile(path);
     },
-    onRevealRecent: (path) => void revealFile(path),
+    onOpenRecentFolder: (path) => {
+      focusIfSplit();
+      void openFolderPath(path);
+    },
+    onOpenWebDoc: (url) => {
+      focusIfSplit();
+      void openWebUrl(url);
+    },
+    onEditWebDoc: (item) => openEditWebDocModal(item),
+    onRemoveWebDoc: (id) => {
+      void api
+        .deleteWebDoc({ id })
+        .then((lib) => {
+          store.webDocs = lib;
+          refreshAllWebChrome();
+        })
+        .catch((e) => toast(errMsg(e), "error"));
+    },
+    onClearWebHistory: () => {
+      void api
+        .deleteWebDoc({ clearHistory: true })
+        .then((lib) => {
+          store.webDocs = lib;
+          refreshAllWebChrome();
+          toast("已清空未归类网页", "info");
+        })
+        .catch((e) => toast(errMsg(e), "error"));
+    },
+    onOpenExternalWebDoc: (url) => {
+      void openExternalUrl(url);
+    },
+    onRevealRecent: (path) => void revealFile(path, false),
+    onRevealRecentFolder: (path) => void revealFile(path, true),
     onCopyRecentPath: (path) => {
       api
         .setClipboard(path)
-        .then(() => toast("已复制文件路径", "success"))
+        .then(() => toast("已复制路径", "success"))
         .catch((err) => toast(errMsg(err), "error"));
     },
     onRemoveRecent: (path) => void removeRecentItem(path),
+    onRemoveRecentFolder: (path) => void removeRecentFolderItem(path),
     onClearRecent: () => void clearAllRecent(),
+    onClearRecentFolders: () => void clearAllRecentFolders(),
   });
 }
 
@@ -2713,13 +3956,15 @@ function renderPaneHeader(
   iconEl.innerHTML =
     kind === "none"
       ? ICONS.home
-      : kind === "text"
-        ? ICONS.codeFile
-        : kind === "md"
-          ? ICONS.md
-          : kind === "docx"
-            ? ICONS.doc
-            : ICONS.sheet;
+      : kind === "web"
+        ? ICONS.globe
+        : kind === "text"
+          ? ICONS.codeFile
+          : kind === "md"
+            ? ICONS.md
+            : kind === "docx"
+              ? ICONS.doc
+              : ICONS.sheet;
 
   const titleEl = document.createElement("span");
   titleEl.className = "pane-title";
@@ -2738,7 +3983,21 @@ function renderPaneHeader(
   const actions = document.createElement("div");
   actions.className = "pane-actions";
 
-  if (doc?.path) {
+  if (doc?.kind === "web" && tab.web?.url) {
+    const webUrl = tab.web.url;
+    const extBtn = document.createElement("button");
+    extBtn.type = "button";
+    extBtn.className = "pane-action-btn";
+    extBtn.title = "在外部浏览器打开";
+    extBtn.setAttribute("aria-label", "在外部浏览器打开");
+    extBtn.innerHTML = ICONS.externalLink;
+    extBtn.addEventListener("pointerdown", (e) => e.stopPropagation());
+    extBtn.onclick = (e) => {
+      e.stopPropagation();
+      void openExternalUrl(webUrl);
+    };
+    actions.appendChild(extBtn);
+  } else if (doc?.path) {
     const docPath = doc.path;
     const revealPaneBtn = document.createElement("button");
     revealPaneBtn.type = "button";
@@ -3182,6 +4441,13 @@ function mountPane(rt: PaneRuntime, tab: DocTab | null): void {
   rt.mountedTabId = tab.id;
   rt.mountedDocRef = tab.doc;
 
+  if (tab.doc.kind === "web") {
+    rt.mountedSheetIdx = 0;
+    rt.tabsEl.innerHTML = "";
+    webTabMgr.mount(rt.idx, rt.bodyEl, tab);
+    return;
+  }
+
   if (tab.doc.kind === "docx") {
     rt.mountedSheetIdx = 0;
     rt.tabsEl.innerHTML = "";
@@ -3337,7 +4603,9 @@ function mountPane(rt: PaneRuntime, tab: DocTab | null): void {
     rt.text = mountTextEditor(rt.bodyEl, tab.doc.text ?? "", {
       lang,
       eol: tab.doc.eol,
-      readOnly: tab.nestedLink ? !tab.nestedLink.editable : false,
+      readOnly: tab.nestedLink
+        ? !tab.nestedLink.editable
+        : EMBED_MODE && embedReadOnly,
       onMutate: () => {
         if (tab.nestedLink) {
           if (!tab.nestedLink.hasPendingEdits) {
@@ -3430,6 +4698,15 @@ function syncChrome(): void {
       return;
     }
 
+    if (doc.kind === "web") {
+      clearSelPanel();
+      curDocxState = null;
+      outlinePanel.classList.add("hidden");
+      btnOutline.classList.remove("active");
+      document.body.dataset.outline = "0";
+      return;
+    }
+
     if (doc.kind === "docx") {
       clearSelPanel();
       setOutlineOpen(tab!.outlineOpen);
@@ -3500,19 +4777,28 @@ function reconcilePanes(): void {
     const targetIsDocx = !!target.doc && target.doc.kind === "docx";
     const targetIsMd = !!target.doc && target.doc.kind === "md";
     const targetIsText = !!target.doc && target.doc.kind === "text";
+    const targetIsWeb = !!target.doc && target.doc.kind === "web";
     const unchanged =
       rt.mountedTabId === target.id &&
       rt.mountedDocRef === target.doc &&
       (!targetIsSheet || (rt.sheet !== null && rt.mountedSheetIdx === target.sheetIdx)) &&
       (!targetIsDocx || rt.docx !== null) &&
       (!targetIsMd || rt.md !== null) &&
-      (!targetIsText || rt.text !== null);
+      (!targetIsText || rt.text !== null) &&
+      !targetIsWeb;
 
     if (unchanged) {
       rt.paneEl.dataset.kind = paneKindOf(target);
       if (rt.sheet) {
         requestAnimationFrame(() => rt.sheet?.fit(0));
       }
+    } else if (
+      targetIsWeb &&
+      rt.mountedTabId === target.id &&
+      rt.mountedDocRef === target.doc
+    ) {
+      rt.paneEl.dataset.kind = "web";
+      webTabMgr.syncAllBounds();
     } else {
       teardownPane(rt, { skipSync: true });
       mountPane(rt, target);
@@ -3523,6 +4809,7 @@ function reconcilePanes(): void {
   panesRt[1].paneEl.classList.toggle("active-pane", store.activePane === 1);
   syncChrome();
   renderDocTabs();
+  syncFolderSidebarTabs();
 }
 
 function focusPane(paneIdx: 0 | 1): void {
@@ -3713,15 +5000,17 @@ function renderDocTabs(): void {
     const doc = tab.doc;
     const kind = !doc
       ? "home"
-      : doc.kind === "text"
-        ? docTextLang(doc)
-        : doc.kind === "docx"
-          ? "docx"
-          : doc.kind === "md"
-            ? "md"
-            : doc.kind === "csv"
-              ? "csv"
-              : "xlsx";
+      : doc.kind === "web"
+        ? "web"
+        : doc.kind === "text"
+          ? docTextLang(doc)
+          : doc.kind === "docx"
+            ? "docx"
+            : doc.kind === "md"
+              ? "md"
+              : doc.kind === "csv"
+                ? "csv"
+                : "xlsx";
     const tabName = doc ? doc.name : "新标签页";
     const isActive = tab.id === store.activeTabId;
     const paneIdx = findPaneByTabId(tab.id);
@@ -3732,24 +5021,27 @@ function renderDocTabs(): void {
       `doc-tab kind-${kind}` +
       (isActive ? " active" : "") +
       (inSplit ? " in-split" : "") +
-      (tab.dirty ? " is-dirty" : "");
+      (tab.dirty ? " is-dirty" : "") +
+      (tab.web?.loading ? " is-loading" : "");
     el.dataset.tabId = tab.id;
     el.setAttribute("role", "tab");
     el.setAttribute("aria-selected", String(isActive));
-    el.title = doc ? doc.path || doc.name : "新标签页";
+    el.title = doc ? tab.web?.url || doc.path || doc.name : "新标签页";
 
     const icon = document.createElement("span");
     icon.className = "doc-tab-icon";
     icon.innerHTML =
       kind === "home"
         ? ICONS.home
-        : doc?.kind === "text"
-          ? ICONS.codeFile
-          : kind === "md"
-            ? ICONS.md
-            : kind === "docx"
-              ? ICONS.doc
-              : ICONS.sheet;
+        : kind === "web"
+          ? ICONS.globe
+          : doc?.kind === "text"
+            ? ICONS.codeFile
+            : kind === "md"
+              ? ICONS.md
+              : kind === "docx"
+                ? ICONS.doc
+                : ICONS.sheet;
 
     const title = document.createElement("span");
     title.className = "doc-tab-title";
@@ -3866,36 +5158,63 @@ function renderDocTabs(): void {
         }
       }
       if (doc) {
-        items.push(
-          { type: "sep" },
-          {
-            label: "保存",
-            shortcut: "⌘S",
-            onSelect: () => {
-              if (tab.id !== store.activeTabId) switchDocTab(tab.id);
-              void saveDoc(false);
-            },
-          }
-        );
-        if (doc.path) {
+        if (doc.kind === "web" && tab.web) {
+          const webUrl = tab.web.url;
           items.push(
+            { type: "sep" },
             {
-              label: "打开文件所在位置",
-              shortcut: tab.id === store.activeTabId ? "⌥⌘R" : undefined,
-              icon: ICONS.reveal,
-              onSelect: () => void revealFile(doc.path),
+              label: "归类与编辑",
+              icon: ICONS.star,
+              onSelect: () => void openCategorizeForWebTab(tab),
             },
             {
-              label: "复制文件路径",
+              label: "在外部浏览器打开",
+              icon: ICONS.externalLink,
+              onSelect: () => void openExternalUrl(webUrl),
+            },
+            {
+              label: "复制链接",
               icon: ICONS.copy,
               onSelect: () => {
                 api
-                  .setClipboard(doc.path)
-                  .then(() => toast("已复制文件路径", "success"))
+                  .setClipboard(webUrl)
+                  .then(() => toast("已复制链接", "success"))
                   .catch((err) => toast(errMsg(err), "error"));
               },
             }
           );
+        } else {
+          items.push(
+            { type: "sep" },
+            {
+              label: "保存",
+              shortcut: "⌘S",
+              onSelect: () => {
+                if (tab.id !== store.activeTabId) switchDocTab(tab.id);
+                void saveDoc(false);
+              },
+            }
+          );
+          if (doc.path) {
+            items.push(
+              {
+                label: "打开文件所在位置",
+                shortcut: tab.id === store.activeTabId ? "⌥⌘R" : undefined,
+                icon: ICONS.reveal,
+                onSelect: () => void revealFile(doc.path),
+              },
+              {
+                label: "复制文件路径",
+                icon: ICONS.copy,
+                onSelect: () => {
+                  api
+                    .setClipboard(doc.path)
+                    .then(() => toast("已复制文件路径", "success"))
+                    .catch((err) => toast(errMsg(err), "error"));
+                },
+              }
+            );
+          }
         }
       }
       openMenu({ x: e.clientX, y: e.clientY }, items);
@@ -3962,6 +5281,51 @@ function openDocInTab(doc: Doc): void {
   setActiveTabId(tab.id);
   document.body.dataset.hasTabs = "1";
   reconcilePanes();
+}
+
+function replaceTabsWithDoc(doc: Doc): void {
+  if (tabsCollapsed) setTabsCollapsed(false, true);
+  cancelActiveInlineRename();
+  if (fxDirty) commitFx();
+  resetFxEditState();
+  cancelPainters();
+  closePopovers();
+  findBar.close();
+  if (isSplit()) {
+    closeSplitPane(1);
+  }
+  store.tabs = [];
+  store.panes = [null, null];
+  store.activePane = 0;
+  const tab = createTab(doc);
+  tab.dirty = false;
+  setActiveTabId(tab.id);
+  document.body.dataset.hasTabs = "1";
+  reconcilePanes();
+  if (EMBED_MODE && embedReadOnly && doc.kind === "text") {
+    activeText()?.setReadOnly(true);
+  }
+}
+
+function firstFileInEntries(entries: api.FolderEntry[]): string | null {
+  for (const e of entries) {
+    if (!e.isDir) return e.path;
+  }
+  for (const e of entries) {
+    if (e.isDir && e.children?.length) {
+      const nested = firstFileInEntries(e.children);
+      if (nested) return nested;
+    }
+  }
+  return null;
+}
+
+function firstFolderFilePath(entries: api.FolderEntry[]): string | null {
+  const readme = entries.find(
+    (e) => !e.isDir && e.name.toLowerCase() === "readme.md"
+  );
+  if (readme) return readme.path;
+  return firstFileInEntries(entries);
 }
 
 function switchDocTab(tabId: string): void {
@@ -4542,6 +5906,19 @@ async function closeDocTab(tabId: string): Promise<boolean> {
       }
       teardownPane(mountedRt, { skipSync: true });
     }
+    if (tab.doc?.kind === "web") {
+      const metaTimer = metaSyncTimers.get(tabId);
+      if (metaTimer !== undefined) {
+        window.clearTimeout(metaTimer);
+        metaSyncTimers.delete(tabId);
+      }
+      webTabMgr.closeTab(tabId);
+      webFindAdapters.delete(tabId);
+      pendingTitleVisitSync.delete(tabId);
+      lastSyncedMetaByTab.delete(tabId);
+      lastRecordedCanonicalByTab.delete(tabId);
+      lastHistoryMetaByTab.delete(tabId);
+    }
     const { wasActive, collapsedSplit, nextTab } = removeTab(tabId);
     if (store.tabs.length === 0 || !nextTab) {
       welcome();
@@ -4625,15 +6002,24 @@ function welcome(): void {
   if (store.tabs.length === 0) setTabsCollapsed(false, false);
   else syncBrandLogoDrawer();
   refreshTitle();
+  syncFolderSidebarTabs();
   syncToolbarClampLayout();
 }
 
 async function refreshPrefs(): Promise<void> {
   try {
-    const prev = JSON.stringify(store.prefs.recent);
+    const prev = JSON.stringify({
+      recent: store.prefs.recent,
+      recentFolders: store.prefs.recentFolders,
+    });
     store.prefs = await api.getPrefs();
     applyAppearance(store.prefs);
-    if (JSON.stringify(store.prefs.recent) !== prev) {
+    folderSidebar.setRecentFolders(store.prefs.recentFolders);
+    const next = JSON.stringify({
+      recent: store.prefs.recent,
+      recentFolders: store.prefs.recentFolders,
+    });
+    if (next !== prev) {
       refreshOpenWelcomes();
     }
   } catch {
@@ -4646,36 +6032,73 @@ async function toggleRecentPopover(fromKeyboard = false): Promise<void> {
     closePopovers();
     return;
   }
-  const prev = JSON.stringify(store.prefs.recent);
+  const prev = JSON.stringify({
+    recent: store.prefs.recent,
+    recentFolders: store.prefs.recentFolders,
+  });
   try {
-    store.prefs = await api.getPrefs();
+    const [prefsRes, webDocsRes] = await Promise.all([
+      api.getPrefs(),
+      api.getWebDocs().catch(() => null),
+    ]);
+    store.prefs = prefsRes;
+    folderSidebar.setRecentFolders(store.prefs.recentFolders);
+    if (webDocsRes) {
+      store.webDocs = webDocsRes;
+      renderWebDocsSidebar();
+    }
   } catch {
     /* fall back to cached store.prefs */
   }
   if (!store.doc && !isSplit()) {
-    if (JSON.stringify(store.prefs.recent) !== prev) {
+    const next = JSON.stringify({
+      recent: store.prefs.recent,
+      recentFolders: store.prefs.recentFolders,
+    });
+    if (next !== prev) {
       refreshOpenWelcomes();
     }
     const firstItem = panesRt[0].bodyEl.querySelector<HTMLElement>(".w-recent-item");
     if (firstItem) firstItem.focus();
-    else toast("暂无历史打开文件", "info");
+    else toast("暂无历史记录", "info");
     return;
   }
 
   btnRecent.classList.add("active");
   btnRecent.setAttribute("aria-expanded", "true");
+  const activeWebTab = getActiveTab();
   openRecentPopover(btnRecent, {
     items: store.prefs.recent,
-    currentPath: store.doc?.path || undefined,
+    folders: store.prefs.recentFolders,
+    webDocs: store.webDocs.items,
+    webGroups: store.webDocs.groups,
+    currentPath: store.doc?.kind === "web" ? undefined : store.doc?.path || undefined,
+    currentFolderPath: store.folder?.path || undefined,
+    currentWebUrl:
+      activeWebTab?.doc?.kind === "web"
+        ? (activeWebTab.web?.canonicalUrl ?? activeWebTab.doc.path)
+        : undefined,
     openPaths: new Set(
       store.tabs
+        .filter((t) => t.doc?.kind !== "web")
         .map((t) => t.doc?.path)
         .filter((p): p is string => Boolean(p))
+    ),
+    openWebUrls: new Set(
+      store.tabs
+        .filter((t) => t.doc?.kind === "web")
+        .map((t) => t.web?.canonicalUrl ?? t.doc?.path)
+        .filter((u): u is string => Boolean(u))
     ),
     inEditor: true,
     autoFocus: fromKeyboard,
     onOpen: (path) => void openRecentFile(path),
-    onReveal: (path) => void revealFile(path),
+    onOpenFolder: (path) => void openFolderPath(path),
+    onOpenWebDoc: (url) => void openWebUrl(url),
+    onOpenExternalWebDoc: (url) => void openExternalUrl(url),
+    onOpenWebUrlDialog: () => void openWebUrlDialog(),
+    onReveal: (path) => void revealFile(path, false),
+    onRevealFolder: (path) => void revealFile(path, true),
     onRemove: async (path) => {
       try {
         store.prefs = await api.removeRecent({ path });
@@ -4683,6 +6106,24 @@ async function toggleRecentPopover(fromKeyboard = false): Promise<void> {
         toast(errMsg(e), "error");
       }
       return store.prefs.recent;
+    },
+    onRemoveFolder: async (path) => {
+      try {
+        store.prefs = await api.removeRecentFolder({ path });
+        folderSidebar.setRecentFolders(store.prefs.recentFolders);
+      } catch (e) {
+        toast(errMsg(e), "error");
+      }
+      return store.prefs.recentFolders;
+    },
+    onRemoveWebDoc: async (id) => {
+      try {
+        store.webDocs = await api.deleteWebDoc({ id });
+        refreshAllWebChrome();
+      } catch (e) {
+        toast(errMsg(e), "error");
+      }
+      return store.webDocs.items;
     },
     onClear: async () => {
       try {
@@ -4693,7 +6134,28 @@ async function toggleRecentPopover(fromKeyboard = false): Promise<void> {
       }
       return store.prefs.recent;
     },
+    onClearFolders: async () => {
+      try {
+        store.prefs = await api.removeRecentFolder({ all: true });
+        folderSidebar.setRecentFolders(store.prefs.recentFolders);
+        toast("已清空历史文件夹", "info");
+      } catch (e) {
+        toast(errMsg(e), "error");
+      }
+      return store.prefs.recentFolders;
+    },
+    onClearWebHistory: async () => {
+      try {
+        store.webDocs = await api.deleteWebDoc({ clearHistory: true });
+        refreshAllWebChrome();
+        toast("已清空未归类网页", "info");
+      } catch (e) {
+        toast(errMsg(e), "error");
+      }
+      return store.webDocs.items;
+    },
     onOpenDialog: () => void openDialog(),
+    onOpenFolderDialog: () => void openFolderDialog(),
     onClose: () => {
       btnRecent.classList.remove("active");
       btnRecent.setAttribute("aria-expanded", "false");
@@ -4739,6 +6201,26 @@ async function removeRecentItem(path: string): Promise<void> {
 async function clearAllRecent(): Promise<void> {
   try {
     store.prefs = await api.removeRecent({ all: true });
+    refreshOpenWelcomes();
+  } catch (e) {
+    toast(errMsg(e), "error");
+  }
+}
+
+async function removeRecentFolderItem(path: string): Promise<void> {
+  try {
+    store.prefs = await api.removeRecentFolder({ path });
+    folderSidebar.setRecentFolders(store.prefs.recentFolders);
+    refreshOpenWelcomes();
+  } catch (e) {
+    toast(errMsg(e), "error");
+  }
+}
+
+async function clearAllRecentFolders(): Promise<void> {
+  try {
+    store.prefs = await api.removeRecentFolder({ all: true });
+    folderSidebar.setRecentFolders(store.prefs.recentFolders);
     refreshOpenWelcomes();
   } catch (e) {
     toast(errMsg(e), "error");
@@ -4982,10 +6464,18 @@ async function saveDoc(
   forceAs = false,
   targetTab: DocTab | null = getActiveTab()
 ): Promise<boolean> {
+  if (EMBED_MODE && embedReadOnly) {
+    toast("只读预览模式，不可保存", "info");
+    return false;
+  }
   const d = targetTab?.doc;
   if (!targetTab || !d) {
     toast("没有打开的文档", "error");
     return false;
+  }
+  if (d.kind === "web") {
+    void openCategorizeForWebTab(targetTab);
+    return true;
   }
   if (!forceAs && targetTab.nestedLink) {
     return await applyNestedWriteBack(targetTab);
@@ -5014,7 +6504,18 @@ async function saveDoc(
       if (rt) renderPaneHeader(rt, targetTab, true);
     }
     renderDocTabs();
+    syncFolderSidebarTabs();
+    if (d.path) maybeRefreshFolderForPath(d.path);
     void refreshPrefs();
+    if (EMBED_MODE) {
+      postToParent({ type: "pagey:saved", path: d.path || "", name: d.name || "" });
+      postToParent({
+        type: "pagey:dirty",
+        dirty: false,
+        path: d.path || "",
+        name: d.name || "",
+      });
+    }
     toast("已保存", "success");
     return true;
   } catch (e) {
@@ -5083,7 +6584,7 @@ function handleCloseTabOrWindow(): void {
   if (closeActiveModal()) return;
   if (store.tabs.length > 0 && store.activeTabId) {
     void closeDocTab(store.activeTabId);
-  } else {
+  } else if (!EMBED_MODE) {
     void quitApp();
   }
 }
@@ -5567,7 +7068,9 @@ nameText.oncontextmenu = (e) => {
   openMenu({ x: e.clientX, y: e.clientY }, items);
 };
 btnReveal.onclick = () => void revealFile(store.doc?.path);
+btnFolderSidebar.onclick = () => toggleFolderSidebar();
 $("btn-open").onclick = () => void openDialog();
+$("btn-open-web").onclick = () => void openWebUrlDialog();
 btnRecent.onclick = () => void toggleRecentPopover(false);
 $("btn-new").onclick = () => openNewDocPicker();
 btnTabAdd.onclick = () => openNewStartTab();
@@ -5594,6 +7097,8 @@ brandLogo.onclick = () => setTabsCollapsed(!tabsCollapsed, true);
 btnToolbar.onclick = () => setToolbarOpen(!toolbarOpen, true);
 btnAppear.onclick = () => toggleAppearancePopover(btnAppear);
 welcomeAppear.onclick = () => toggleAppearancePopover(welcomeAppear);
+$("btn-web-history").onclick = () => void openWebHistoryDialog();
+$("welcome-web-history").onclick = () => void openWebHistoryDialog();
 btnTheme.onclick = cycleTheme;
 welcomeTheme.onclick = cycleTheme;
 btnStyle.onclick = toggleUiStyle;
@@ -6133,7 +7638,7 @@ window.addEventListener(
       if (k === "q" && !e.shiftKey && !e.altKey) {
         e.preventDefault();
         e.stopImmediatePropagation();
-        void quitApp();
+        if (!EMBED_MODE) void quitApp();
         return;
       }
       if (isMac && k === "m" && !e.shiftKey && !e.altKey) {
@@ -6145,13 +7650,15 @@ window.addEventListener(
       if (k === "w" && e.shiftKey && !e.altKey) {
         e.preventDefault();
         e.stopImmediatePropagation();
-        void quitApp();
+        if (!EMBED_MODE) void quitApp();
         return;
       }
       if (k === "w" && !e.shiftKey && !e.altKey) {
         e.preventDefault();
         e.stopImmediatePropagation();
-        handleCloseTabOrWindow();
+        if (!(EMBED_MODE && EMBED_CHROME === "compact")) {
+          handleCloseTabOrWindow();
+        }
         return;
       }
     }
@@ -6193,6 +7700,19 @@ window.addEventListener(
       e.preventDefault();
       e.stopImmediatePropagation();
       cancelPainters();
+      return;
+    }
+
+    if (
+      EMBED_MODE &&
+      e.key === "Escape" &&
+      !(e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) &&
+      !hasOpenModal() &&
+      !hasOpenPopover() &&
+      !findBar.isOpen() &&
+      activeRenameTabId === null
+    ) {
+      postToParent({ type: "pagey:escape" });
       return;
     }
 
@@ -6242,14 +7762,37 @@ window.addEventListener(
 
     if (!primaryMod) return;
 
-    if (k === "o") {
+    if (e.altKey && !e.shiftKey && (k === "o" || e.code === "KeyO")) {
       e.preventDefault();
       e.stopImmediatePropagation();
+      if (!EMBED_MODE) void openFolderDialog();
+    } else if (!e.altKey && (k === "l" || e.code === "KeyL")) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      if (EMBED_MODE) return;
+      if (e.shiftKey) toggleWebSidebar();
+      else void openWebUrlDialog();
+    } else if (!e.altKey && e.shiftKey && (k === "h" || e.code === "KeyH")) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      if (EMBED_MODE) return;
+      void openWebHistoryDialog();
+    } else if (k === "o") {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      if (EMBED_MODE) return;
       if (e.shiftKey) void toggleRecentPopover(true);
       else void openDialog();
+    } else if (!e.altKey && !e.shiftKey && (e.key === "\\" || e.code === "Backslash")) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      if (!(EMBED_MODE && EMBED_CHROME === "compact")) {
+        toggleFolderSidebar();
+      }
     } else if (k === "s") {
       e.preventDefault();
       e.stopImmediatePropagation();
+      if (EMBED_MODE && e.shiftKey) return;
       void saveDoc(e.shiftKey);
     } else if (e.altKey && !e.shiftKey && (k === "r" || e.code === "KeyR")) {
       e.preventDefault();
@@ -6258,6 +7801,7 @@ window.addEventListener(
     } else if (k === "n" || (e.altKey && !e.shiftKey && e.code === "KeyN")) {
       e.preventDefault();
       e.stopImmediatePropagation();
+      if (EMBED_MODE) return;
       if (e.altKey && !e.shiftKey) void newDoc("md");
       else if (e.shiftKey) void newDoc("docx");
       else openNewDocPicker();
@@ -6302,7 +7846,9 @@ window.addEventListener(
     } else if (k === "t" && !e.shiftKey && !e.altKey) {
       e.preventDefault();
       e.stopImmediatePropagation();
-      openNewStartTab();
+      if (!(EMBED_MODE && EMBED_CHROME === "compact")) {
+        openNewStartTab();
+      }
     } else if (
       e.shiftKey &&
       !e.altKey &&
@@ -6490,6 +8036,21 @@ window.addEventListener(
     case "open":
       void openDialog();
       break;
+    case "open-folder":
+      void openFolderDialog();
+      break;
+    case "open-web-url":
+      void openWebUrlDialog();
+      break;
+    case "toggle-folder-sidebar":
+      toggleFolderSidebar();
+      break;
+    case "toggle-web-sidebar":
+      toggleWebSidebar();
+      break;
+    case "web-history":
+      void openWebHistoryDialog();
+      break;
     case "recent":
       void toggleRecentPopover(true);
       break;
@@ -6566,6 +8127,7 @@ window.addEventListener("dragenter", (e) => {
       "支持 .xlsx、.csv、.docx、.md、.yaml、.json、.jsonl、.xml、.sql、.txt";
   }
   dropOverlay.classList.remove("hidden");
+  webTabMgr.setSuspendedReason("file-drop", true);
 });
 
 window.addEventListener("dragover", (e) => {
@@ -6575,13 +8137,17 @@ window.addEventListener("dragover", (e) => {
 window.addEventListener("dragleave", (e) => {
   if (!hasFiles(e)) return;
   dragDepth = Math.max(0, dragDepth - 1);
-  if (dragDepth === 0) dropOverlay.classList.add("hidden");
+  if (dragDepth === 0) {
+    dropOverlay.classList.add("hidden");
+    webTabMgr.setSuspendedReason("file-drop", false);
+  }
 });
 
 window.addEventListener("drop", (e) => {
   e.preventDefault();
   dragDepth = 0;
   dropOverlay.classList.add("hidden");
+  webTabMgr.setSuspendedReason("file-drop", false);
   const files = Array.from(e.dataTransfer?.files ?? []);
   if (files.length === 0) return;
   const allowMdImg = store.doc?.kind === "md";
@@ -6610,7 +8176,7 @@ window.addEventListener("drop", (e) => {
 });
 
 window.addEventListener("beforeunload", (e) => {
-  if (hasAnyDirtyTab()) {
+  if (!EMBED_MODE && hasAnyDirtyTab()) {
     e.preventDefault();
     e.returnValue = "";
   }
@@ -6631,6 +8197,7 @@ window.addEventListener("resize", () => {
     resizeRaf = 0;
     fitAllMountedSheets();
     relayoutMermaidDiagrams();
+    webTabMgr.syncAllBounds();
   });
 });
 
@@ -6653,6 +8220,35 @@ window.addEventListener("focus", () => {
 let drainingOpens = false;
 let drainOpensAgain = false;
 
+async function openPendingPath(path: string): Promise<void> {
+  const existing = findTabByPath(path);
+  if (existing) {
+    await openRecentFile(path);
+    return;
+  }
+  try {
+    const doc = await api.open(path);
+    openDocInTab(doc);
+    void refreshPrefs();
+  } catch (e) {
+    const msg = errMsg(e);
+    if (msg === "path is a directory") {
+      await openFolderPath(path);
+      return;
+    }
+    toast(msg, "error");
+    void refreshPrefs();
+  }
+}
+
+async function openPendingUrl(item: PendingWebOpen): Promise<void> {
+  if (!item.url) return;
+  await openWebUrl(item.url, {
+    groupName: item.group || undefined,
+    title: item.title || undefined,
+  });
+}
+
 async function drainPendingOpens(): Promise<void> {
   if (drainingOpens) {
     drainOpensAgain = true;
@@ -6662,9 +8258,14 @@ async function drainPendingOpens(): Promise<void> {
   try {
     do {
       drainOpensAgain = false;
-      const { paths } = await api.pendingOpens().catch(() => ({ paths: [] }));
+      const { paths, urls } = await api
+        .pendingOpens()
+        .catch(() => ({ paths: [], urls: [] as PendingWebOpen[] }));
       for (const p of paths) {
-        await openRecentFile(p);
+        await openPendingPath(p);
+      }
+      for (const u of urls ?? []) {
+        await openPendingUrl(u);
       }
     } while (drainOpensAgain);
   } finally {
@@ -6677,17 +8278,330 @@ async function drainPendingOpens(): Promise<void> {
     void drainPendingOpens();
   };
 
+/* ---- embedded postMessage bridge ---- */
+
+if (EMBED_MODE) {
+  window.addEventListener("message", (ev) => {
+    if (ev.origin !== window.location.origin) return;
+    const msg = ev.data as Record<string, unknown> | null;
+    if (!msg || typeof msg !== "object" || typeof msg.type !== "string") return;
+    switch (msg.type) {
+      case "pagey:theme": {
+        if (
+          msg.theme === "system" ||
+          msg.theme === "light" ||
+          msg.theme === "dark"
+        ) {
+          applyTheme(msg.theme, false);
+        }
+        if (msg.uiStyle === "macos" || msg.uiStyle === "ascii") {
+          applyUiStyle(msg.uiStyle, false);
+        }
+        if (typeof msg.uiFont === "string" || typeof msg.monoFont === "string") {
+          const nextPrefs: Prefs = {
+            ...store.prefs,
+            ...(typeof msg.uiFont === "string" ? { uiFont: msg.uiFont } : {}),
+            ...(typeof msg.monoFont === "string" ? { monoFont: msg.monoFont } : {}),
+          };
+          store.prefs = nextPrefs;
+          applyAppearance(nextPrefs);
+        }
+        break;
+      }
+      case "pagey:open": {
+        const path = typeof msg.path === "string" ? msg.path : "";
+        if (!path) {
+          postToParent({ type: "pagey:error", message: "missing path" });
+          return;
+        }
+        const readOnly = Boolean(msg.readOnly);
+        const replaceTabs = Boolean(msg.replaceTabs);
+        const targetLine =
+          typeof msg.line === "number" &&
+          Number.isFinite(msg.line) &&
+          msg.line >= 1
+            ? Math.floor(msg.line)
+            : null;
+        void (async () => {
+          try {
+            setEmbedReadOnly(readOnly);
+            const doc = await api.open(path);
+            if (replaceTabs) {
+              replaceTabsWithDoc(doc);
+            } else {
+              openDocInTab(doc);
+              if (embedReadOnly && doc.kind === "text") {
+                activeText()?.setReadOnly(true);
+              }
+            }
+            if (targetLine !== null && doc.kind === "text") {
+              requestAnimationFrame(() => activeText()?.scrollToLine(targetLine));
+            }
+            postToParent({
+              type: "pagey:loaded",
+              path: doc.path || path,
+              name: doc.name || "",
+              kind: doc.kind,
+              ...(doc.lang ? { lang: doc.lang } : {}),
+              readOnly: embedReadOnly,
+            });
+          } catch (e) {
+            postToParent({ type: "pagey:error", path, message: errMsg(e) });
+          }
+        })();
+        break;
+      }
+      case "pagey:reload": {
+        const reqPath = typeof msg.path === "string" ? msg.path : "";
+        const force = Boolean(msg.force);
+        const targetLine =
+          typeof msg.line === "number" &&
+          Number.isFinite(msg.line) &&
+          msg.line >= 1
+            ? Math.floor(msg.line)
+            : null;
+        const targetTab = reqPath ? findTabByPath(reqPath) : getActiveTab();
+        if (!targetTab || !targetTab.doc?.path) {
+          postToParent({
+            type: "pagey:reloaded",
+            path: reqPath,
+            status: "not_open",
+          });
+          return;
+        }
+        const targetPath = targetTab.doc.path;
+        if (targetTab.dirty && !force) {
+          toast("文件已在外部修改，当前有未保存改动，未自动覆盖", "info");
+          postToParent({
+            type: "pagey:reload-skipped",
+            path: targetPath,
+            name: targetTab.doc.name || "",
+            reason: "dirty",
+          });
+          return;
+        }
+        void (async () => {
+          try {
+            const fresh = await api.open(targetPath);
+            if (!store.tabs.includes(targetTab) || !targetTab.doc) {
+              postToParent({
+                type: "pagey:reloaded",
+                path: targetPath,
+                status: "not_open",
+              });
+              return;
+            }
+            if (targetTab.dirty && !force) {
+              toast("文件已在外部修改，当前有未保存改动，未自动覆盖", "info");
+              postToParent({
+                type: "pagey:reload-skipped",
+                path: targetPath,
+                name: targetTab.doc.name || "",
+                reason: "dirty",
+              });
+              return;
+            }
+            const wasDirty = targetTab.dirty;
+            if (fresh.kind === "text" && targetTab.doc.kind === "text") {
+              const rt = findPaneRtByTabId(targetTab.id);
+              targetTab.doc.text = fresh.text;
+              targetTab.doc.eol = fresh.eol;
+              targetTab.doc.bom = fresh.bom;
+              targetTab.doc.lang = fresh.lang;
+              targetTab.doc.name = fresh.name;
+              if (rt?.text) {
+                const prevScroll = rt.text.getScrollTop();
+                const textHandle = rt.text;
+                textHandle.setText(fresh.text ?? "", { silent: true });
+                const nextLang = docTextLang(fresh);
+                if (textHandle.getLang() !== nextLang) {
+                  textHandle.setLang(nextLang);
+                }
+                requestAnimationFrame(() => {
+                  if (targetLine !== null) {
+                    textHandle.scrollToLine(targetLine);
+                  } else {
+                    textHandle.setScrollTop(prevScroll);
+                  }
+                });
+              }
+              targetTab.dirty = false;
+              if (targetTab.id === store.activeTabId) refreshTitle();
+              if (rt && (isSplit() || targetTab.nestedLink)) {
+                renderPaneHeader(rt, targetTab, isSplit());
+              }
+              renderDocTabs();
+              syncFolderSidebarTabs();
+            } else {
+              replaceTabDoc(targetTab.id, fresh);
+              targetTab.dirty = false;
+              reconcilePanes();
+              if (embedReadOnly && fresh.kind === "text") {
+                findPaneRtByTabId(targetTab.id)?.text?.setReadOnly(true);
+              }
+              if (targetLine !== null && fresh.kind === "text") {
+                requestAnimationFrame(() =>
+                  findPaneRtByTabId(targetTab.id)?.text?.scrollToLine(targetLine)
+                );
+              }
+              if (targetTab.id === store.activeTabId) refreshTitle();
+              renderDocTabs();
+              syncFolderSidebarTabs();
+            }
+            if (wasDirty) {
+              postToParent({
+                type: "pagey:dirty",
+                dirty: false,
+                path: fresh.path || targetPath,
+                name: fresh.name || "",
+              });
+            }
+            postToParent({
+              type: "pagey:reloaded",
+              path: fresh.path || targetPath,
+              name: fresh.name || "",
+              kind: fresh.kind,
+              ...(fresh.lang ? { lang: fresh.lang } : {}),
+              status: "reloaded",
+            });
+          } catch (e) {
+            postToParent({
+              type: "pagey:error",
+              path: targetPath,
+              message: errMsg(e),
+            });
+          }
+        })();
+        break;
+      }
+      case "pagey:open-content": {
+        const name = typeof msg.name === "string" ? msg.name : "";
+        const content = typeof msg.content === "string" ? msg.content : "";
+        if (!name) {
+          postToParent({ type: "pagey:error", message: "missing name" });
+          return;
+        }
+        const readOnly = Boolean(msg.readOnly);
+        void (async () => {
+          try {
+            setEmbedReadOnly(readOnly);
+            const buf = new TextEncoder().encode(content).buffer;
+            const doc = await api.openBytes(name, buf);
+            replaceTabsWithDoc(doc);
+            postToParent({
+              type: "pagey:loaded",
+              path: doc.path || "",
+              name: doc.name || name,
+              kind: doc.kind,
+              readOnly: embedReadOnly,
+            });
+          } catch (e) {
+            postToParent({ type: "pagey:error", message: errMsg(e) });
+          }
+        })();
+        break;
+      }
+      case "pagey:open-folder": {
+        const path = typeof msg.path === "string" ? msg.path : "";
+        if (!path) {
+          postToParent({ type: "pagey:error", message: "missing path" });
+          return;
+        }
+        const openFirstDoc = Boolean(msg.openFirstDoc);
+        void (async () => {
+          try {
+            const listing = await api.listFolder(path, false);
+            store.folder = listing;
+            store.folderSidebarOpen = true;
+            folderSidebar.setListing(listing, []);
+            syncFolderSidebarTabs();
+            applySidebarLayout();
+            if (openFirstDoc) {
+              const curPath = store.doc?.path || "";
+              const hasDocInside =
+                curPath !== "" && isPathInsideFolder(curPath, listing.path);
+              if (!hasDocInside) {
+                const firstPath = firstFolderFilePath(listing.entries);
+                if (firstPath) {
+                  const doc = await api.open(firstPath);
+                  openDocInTab(doc);
+                  if (embedReadOnly && doc.kind === "text") {
+                    activeText()?.setReadOnly(true);
+                  }
+                  postToParent({
+                    type: "pagey:loaded",
+                    path: doc.path || firstPath,
+                    name: doc.name || "",
+                    kind: doc.kind,
+                    readOnly: embedReadOnly,
+                  });
+                }
+              }
+            }
+          } catch (e) {
+            postToParent({ type: "pagey:error", path, message: errMsg(e) });
+          }
+        })();
+        break;
+      }
+      case "pagey:save": {
+        void saveDoc(false);
+        break;
+      }
+      case "pagey:set-md-mode": {
+        const mode = msg.mode;
+        const md = activeMd();
+        if (
+          md &&
+          (mode === "preview" ||
+            mode === "source" ||
+            mode === "split" ||
+            mode === "wysiwyg")
+        ) {
+          const target: MdViewMode = mode === "wysiwyg" ? "preview" : mode;
+          md.setViewMode(target);
+        }
+        break;
+      }
+    }
+  });
+}
+
 /* ---- bootstrap ---- */
 
 initPaperSelectionHighlight();
 
 Promise.all([
-  api.getPrefs().catch((): Prefs => ({ theme: "system", zoom: 100, recent: [] })),
+  api
+    .getPrefs()
+    .catch(
+      (): Prefs => ({
+        theme: "system",
+        zoom: 100,
+        recent: [],
+        recentFolders: [],
+      })
+    ),
   api.state(),
-  api.pendingOpens().catch(() => ({ paths: [] as string[] })),
+  EMBED_MODE
+    ? Promise.resolve({ paths: [] as string[], urls: [] as PendingWebOpen[] })
+    : api
+        .pendingOpens()
+        .catch(() => ({ paths: [] as string[], urls: [] as PendingWebOpen[] })),
+  EMBED_MODE
+    ? Promise.resolve({ groups: [], items: [] } as WebDocsLibrary)
+    : api.getWebDocs().catch((): WebDocsLibrary => ({ groups: [], items: [] })),
+  EMBED_MODE
+    ? Promise.resolve({ supported: false })
+    : api.webTabCapabilities().catch(() => ({ supported: false })),
 ])
-  .then(async ([prefs, doc, pending]) => {
+  .then(async ([prefs, doc, pending, webDocs, webCaps]) => {
     store.prefs = prefs;
+    store.webDocs = webDocs;
+    webTabMgr.setSupported(webCaps.supported);
+    folderSidebar.setListing(store.folder, prefs.recentFolders);
+    renderWebDocsSidebar();
+    applySidebarLayout();
     applyTheme(prefs.theme, false);
     applyUiStyle(prefs.uiStyle === "ascii" ? "ascii" : "macos", false);
     applyZoom(prefs.zoom, false);
@@ -6697,8 +8611,17 @@ Promise.all([
     );
     syncToolbarDrawer();
     applyMdBg(prefs.mdBg ?? "default", false);
+    if (EMBED_MODE) {
+      if (doc) openDocInTab(doc);
+      if (EMBED_CHROME === "workspace" && store.tabs.length === 0 && !store.folder) {
+        welcome();
+      }
+      postToParent({ type: "pagey:ready" });
+      return;
+    }
     if (doc) openDocInTab(doc);
-    for (const p of pending.paths) await openRecentFile(p);
+    for (const p of pending.paths) await openPendingPath(p);
+    for (const u of pending.urls ?? []) await openPendingUrl(u);
     if (store.tabs.length === 0) welcome();
     void drainPendingOpens();
   })
@@ -6710,6 +8633,14 @@ Promise.all([
     toolbarDock.setPosition("top");
     syncToolbarDrawer();
     applyMdBg("default", false);
+    if (EMBED_MODE) {
+      if (EMBED_CHROME === "workspace" && store.tabs.length === 0 && !store.folder) {
+        welcome();
+      }
+      toast(errMsg(e), "error");
+      postToParent({ type: "pagey:ready" });
+      return;
+    }
     if (store.tabs.length === 0) welcome();
     toast(errMsg(e), "error");
   });

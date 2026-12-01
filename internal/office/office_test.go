@@ -1495,3 +1495,68 @@ func TestImportedBytesCleanupAndCSVJagged(t *testing.T) {
 		t.Fatalf("reloaded CSV=%+v", reloadedCSV.Sheets[0].Cells)
 	}
 }
+
+func TestKindForExt(t *testing.T) {
+	cases := []struct {
+		in     string
+		want   string
+		wantOK bool
+	}{
+		// Supported filenames (lowercase & uppercase)
+		{"report.xlsx", KindXLSX, true},
+		{"REPORT.XLSX", KindXLSX, true},
+		{"/tmp/dir/data.csv", KindCSV, true},
+		{"DATA.CSV", KindCSV, true},
+		{"memo.docx", KindDOCX, true},
+		{"Memo.DocX", KindDOCX, true},
+		{"notes.md", KindMD, true},
+		{"README.MD", KindMD, true},
+		{"guide.markdown", KindMD, true},
+		{"GUIDE.MARKDOWN", KindMD, true},
+		{"config.yaml", KindText, true},
+		{"config.YML", KindText, true},
+		{"feed.xml", KindText, true},
+		{"data.json", KindText, true},
+		{"events.jsonl", KindText, true},
+		{"stream.ndjson", KindText, true},
+		{"query.sql", KindText, true},
+		{"readme.txt", KindText, true},
+		{"README.TXT", KindText, true},
+
+		// Bare extensions
+		{".xlsx", KindXLSX, true},
+		{".XLSX", KindXLSX, true},
+		{".csv", KindCSV, true},
+		{".docx", KindDOCX, true},
+		{".md", KindMD, true},
+		{".MARKDOWN", KindMD, true},
+		{".yaml", KindText, true},
+		{".yml", KindText, true},
+		{".xml", KindText, true},
+		{".json", KindText, true},
+		{".jsonl", KindText, true},
+		{".ndjson", KindText, true},
+		{".sql", KindText, true},
+		{".txt", KindText, true},
+
+		// Unsupported
+		{"image.png", "", false},
+		{".png", "", false},
+		{"doc.pdf", "", false},
+		{".pdf", "", false},
+		{"legacy.xls", "", false},
+		{".xls", "", false},
+		{"legacy.doc", "", false},
+		{".doc", "", false},
+		{"", "", false},
+		{".", "", false},
+		{"noext", "", false},
+	}
+
+	for _, tc := range cases {
+		got, ok := KindForExt(tc.in)
+		if got != tc.want || ok != tc.wantOK {
+			t.Errorf("KindForExt(%q) = (%q, %v), want (%q, %v)", tc.in, got, ok, tc.want, tc.wantOK)
+		}
+	}
+}

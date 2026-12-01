@@ -14,13 +14,19 @@ import (
 )
 
 const (
-	defaultTheme   = "system"
-	defaultZoom    = 100
-	minZoom        = 75
-	maxZoom        = 150
-	minMdWidth     = 40
-	maxMdWidth     = 100
-	maxRecentItems = 20
+	defaultTheme                   = "system"
+	defaultZoom                    = 100
+	minZoom                        = 75
+	maxZoom                        = 150
+	minMdWidth                     = 40
+	maxMdWidth                     = 100
+	maxRecentItems                 = 20
+	maxRecentFolders               = 15
+	minSidebarWidth                = 180
+	maxSidebarWidth                = 480
+	defaultWebHistoryRetentionDays = 7
+	configDirName                  = "pagey"
+	legacyConfigDirName            = "goffice"
 )
 
 // RecentItem records a recently opened or saved document.
@@ -31,35 +37,49 @@ type RecentItem struct {
 	OpenedAt int64  `json:"openedAt"`
 }
 
+// RecentFolder records a recently opened folder.
+type RecentFolder struct {
+	Path     string `json:"path"`
+	Name     string `json:"name"`
+	OpenedAt int64  `json:"openedAt"`
+}
+
 // Prefs holds persisted user preferences and recent files.
 type Prefs struct {
-	Theme          string       `json:"theme"`                    // "system" | "light" | "dark"
-	Zoom           int          `json:"zoom"`                     // 75..150, default 100
-	ToolbarPos     string       `json:"toolbarPos,omitempty"`     // "top" | "bottom" | "left" | "right"
-	MdBg           string       `json:"mdBg,omitempty"`           // "" | "default" | "warm" | "sage" | "sepia" | "mist" | "ink" | "#rrggbb"
-	MdWidth        int          `json:"mdWidth,omitempty"`        // 0 (default 1180px) or 40..100 (percent)
-	UiStyle        string       `json:"uiStyle,omitempty"`        // "" | "macos" | "ascii"
-	UiFont         string       `json:"uiFont,omitempty"`         // custom UI font family
-	MonoFont       string       `json:"monoFont,omitempty"`       // custom monospace font family
-	BgOpacity      float64      `json:"bgOpacity,omitempty"`      // 0 (opaque) or 0.45..0.99
-	BgImage        string       `json:"bgImage,omitempty"`        // filename inside prefs dir
-	BgImageOpacity float64      `json:"bgImageOpacity,omitempty"` // 0 (unset) or 0.05..1.0
-	Recent         []RecentItem `json:"recent"`                   // never nil in JSON (use []RecentItem{})
+	Theme                   string         `json:"theme"`                             // "system" | "light" | "dark"
+	Zoom                    int            `json:"zoom"`                              // 75..150, default 100
+	ToolbarPos              string         `json:"toolbarPos,omitempty"`              // "top" | "bottom" | "left" | "right"
+	MdBg                    string         `json:"mdBg,omitempty"`                    // "" | "default" | "warm" | "sage" | "sepia" | "mist" | "ink" | "#rrggbb"
+	MdWidth                 int            `json:"mdWidth,omitempty"`                 // 0 (default 1180px) or 40..100 (percent)
+	UiStyle                 string         `json:"uiStyle,omitempty"`                 // "" | "macos" | "ascii"
+	UiFont                  string         `json:"uiFont,omitempty"`                  // custom UI font family
+	MonoFont                string         `json:"monoFont,omitempty"`                // custom monospace font family
+	BgOpacity               float64        `json:"bgOpacity,omitempty"`               // 0 (opaque) or 0.45..0.99
+	BgImage                 string         `json:"bgImage,omitempty"`                 // filename inside prefs dir
+	BgImageOpacity          float64        `json:"bgImageOpacity,omitempty"`          // 0 (unset) or 0.05..1.0
+	Recent                  []RecentItem   `json:"recent"`                            // never nil in JSON (use []RecentItem{})
+	RecentFolders           []RecentFolder `json:"recentFolders"`                     // never nil in JSON (use []RecentFolder{})
+	SidebarSide             string         `json:"sidebarSide,omitempty"`             // "" | "left" | "right"
+	SidebarWidth            int            `json:"sidebarWidth,omitempty"`            // 0 (default 248) or 180..480
+	WebHistoryRetentionDays int            `json:"webHistoryRetentionDays,omitempty"` // 3 or 7, default 7
 }
 
 // PrefsPatch specifies optional fields to update via PrefsStore.UpdatePatch.
 type PrefsPatch struct {
-	Theme          *string
-	Zoom           *int
-	ToolbarPos     *string
-	MdBg           *string
-	MdWidth        *int
-	UiStyle        *string
-	UiFont         *string
-	MonoFont       *string
-	BgOpacity      *float64
-	BgImage        *string
-	BgImageOpacity *float64
+	Theme                   *string
+	Zoom                    *int
+	ToolbarPos              *string
+	MdBg                    *string
+	MdWidth                 *int
+	UiStyle                 *string
+	UiFont                  *string
+	MonoFont                *string
+	BgOpacity               *float64
+	BgImage                 *string
+	BgImageOpacity          *float64
+	SidebarSide             *string
+	SidebarWidth            *int
+	WebHistoryRetentionDays *int
 }
 
 // PrefsStore manages concurrency-safe read/write access to Prefs on disk.
@@ -72,12 +92,54 @@ type PrefsStore struct {
 	loaded      bool
 }
 
+func migrateLegacyConfigDir(configRoot string) {
+	if configRoot == "" {
+		return
+	}
+	legacyDir := filepath.Join(configRoot, legacyConfigDirName)
+	newDir := filepath.Join(configRoot, configDirName)
+
+	legacyInfo, err := os.Stat(legacyDir)
+	if err != nil || !legacyInfo.IsDir() {
+		return
+	}
+
+	if _, err := os.Stat(newDir); os.IsNotExist(err) {
+		if err := os.Rename(legacyDir, newDir); err == nil {
+			return
+		}
+	}
+
+	if err := os.MkdirAll(newDir, 0o755); err != nil {
+		return
+	}
+	entries, err := os.ReadDir(legacyDir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !entry.Type().IsRegular() {
+			continue
+		}
+		dstPath := filepath.Join(newDir, entry.Name())
+		if _, err := os.Stat(dstPath); err == nil {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(legacyDir, entry.Name()))
+		if err != nil {
+			continue
+		}
+		_ = os.WriteFile(dstPath, data, 0o600)
+	}
+}
+
 func defaultPrefsPath() string {
 	dir, err := os.UserConfigDir()
 	if err != nil || dir == "" {
 		return ""
 	}
-	return filepath.Join(dir, "goffice", "prefs.json")
+	migrateLegacyConfigDir(dir)
+	return filepath.Join(dir, configDirName, "prefs.json")
 }
 
 func validTheme(t string) bool {
@@ -134,6 +196,39 @@ func normalizeUiStyle(style string) (string, bool) {
 	default:
 		return "", false
 	}
+}
+
+func normalizeSidebarSide(side string) (string, bool) {
+	switch side {
+	case "", "left", "right":
+		return side, true
+	default:
+		return "", false
+	}
+}
+
+func normalizeSidebarWidth(w int) int {
+	if w <= 0 {
+		return 0
+	}
+	if w < minSidebarWidth {
+		return minSidebarWidth
+	}
+	if w > maxSidebarWidth {
+		return maxSidebarWidth
+	}
+	return w
+}
+
+func normalizeWebHistoryRetentionDays(days int) int {
+	if days == 3 {
+		return 3
+	}
+	return defaultWebHistoryRetentionDays
+}
+
+func validWebHistoryRetentionDays(days int) bool {
+	return days == 3 || days == 7
 }
 
 func normalizeFontName(s string) (string, bool) {
@@ -233,6 +328,12 @@ func normalizePrefs(p *Prefs) {
 	if p.Recent == nil {
 		p.Recent = []RecentItem{}
 	}
+	if p.RecentFolders == nil {
+		p.RecentFolders = []RecentFolder{}
+	}
+	p.SidebarSide, _ = normalizeSidebarSide(p.SidebarSide)
+	p.SidebarWidth = normalizeSidebarWidth(p.SidebarWidth)
+	p.WebHistoryRetentionDays = normalizeWebHistoryRetentionDays(p.WebHistoryRetentionDays)
 }
 
 // Dir returns the directory holding the persisted prefs file, or "" if unbacked.
@@ -287,13 +388,28 @@ func newPrefsStore(path string) *PrefsStore {
 	s := &PrefsStore{
 		filePath: path,
 		data: Prefs{
-			Theme:  defaultTheme,
-			Zoom:   defaultZoom,
-			Recent: []RecentItem{},
+			Theme:                   defaultTheme,
+			Zoom:                    defaultZoom,
+			Recent:                  []RecentItem{},
+			RecentFolders:           []RecentFolder{},
+			WebHistoryRetentionDays: defaultWebHistoryRetentionDays,
 		},
 	}
 	s.reloadLocked()
 	return s
+}
+
+// WebHistoryRetentionDays returns the configured web history retention period
+// (3 or 7 days) without statting recent files.
+func (s *PrefsStore) WebHistoryRetentionDays() int {
+	if s == nil {
+		return defaultWebHistoryRetentionDays
+	}
+	s.mu.Lock()
+	s.reloadLocked()
+	days := s.data.WebHistoryRetentionDays
+	s.mu.Unlock()
+	return normalizeWebHistoryRetentionDays(days)
 }
 
 func (s *PrefsStore) reloadLocked() {
@@ -322,16 +438,19 @@ func (s *PrefsStore) reloadLocked() {
 	s.loaded = true
 }
 
-func findInvalidRecentPaths(items []RecentItem) map[string]struct{} {
-	keep := make([]bool, len(items))
+func findInvalidPaths(paths []string, valid func(os.FileInfo) bool) map[string]struct{} {
+	if len(paths) == 0 {
+		return nil
+	}
+	keep := make([]bool, len(paths))
 	var wg sync.WaitGroup
-	wg.Add(len(items))
-	for i, item := range items {
-		go func(idx int, path string) {
+	wg.Add(len(paths))
+	for i, path := range paths {
+		go func(idx int, p string) {
 			defer wg.Done()
-			info, err := os.Stat(path)
-			keep[idx] = err == nil && !info.IsDir()
-		}(i, item.Path)
+			info, err := os.Stat(p)
+			keep[idx] = err == nil && valid(info)
+		}(i, path)
 	}
 	wg.Wait()
 
@@ -341,45 +460,103 @@ func findInvalidRecentPaths(items []RecentItem) map[string]struct{} {
 			if invalid == nil {
 				invalid = make(map[string]struct{})
 			}
-			invalid[items[i].Path] = struct{}{}
+			invalid[paths[i]] = struct{}{}
 		}
 	}
 	return invalid
 }
 
-// Get prunes missing or directory recent items, persists if pruned, and returns
-// a deep copy of the current preferences.
+func findInvalidRecentPaths(items []RecentItem) map[string]struct{} {
+	paths := make([]string, len(items))
+	for i, item := range items {
+		paths[i] = item.Path
+	}
+	return findInvalidPaths(paths, func(info os.FileInfo) bool {
+		return !info.IsDir()
+	})
+}
+
+func findInvalidRecentFolderPaths(folders []RecentFolder) map[string]struct{} {
+	paths := make([]string, len(folders))
+	for i, f := range folders {
+		paths[i] = f.Path
+	}
+	return findInvalidPaths(paths, func(info os.FileInfo) bool {
+		return info.IsDir()
+	})
+}
+
+// Get prunes missing or invalid recent items and recent folders, persists if
+// pruned, and returns a deep copy of the current preferences.
 func (s *PrefsStore) Get() Prefs {
 	s.mu.Lock()
 	s.reloadLocked()
 	snap := s.copyLocked()
 	s.mu.Unlock()
 
-	if len(snap.Recent) == 0 {
+	if len(snap.Recent) == 0 && len(snap.RecentFolders) == 0 {
 		return snap
 	}
 
 	// Stat recent paths concurrently outside s.mu so slow/remote paths do not
 	// block other store operations or serialize behind each other.
-	invalid := findInvalidRecentPaths(snap.Recent)
-	if len(invalid) == 0 {
+	var invalidFiles, invalidFolders map[string]struct{}
+	var wg sync.WaitGroup
+	if len(snap.Recent) > 0 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			invalidFiles = findInvalidRecentPaths(snap.Recent)
+		}()
+	}
+	if len(snap.RecentFolders) > 0 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			invalidFolders = findInvalidRecentFolderPaths(snap.RecentFolders)
+		}()
+	}
+	wg.Wait()
+
+	if len(invalidFiles) == 0 && len(invalidFolders) == 0 {
 		return snap
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.reloadLocked()
-	kept := make([]RecentItem, 0, len(s.data.Recent))
 	pruned := false
-	for _, item := range s.data.Recent {
-		if _, bad := invalid[item.Path]; bad {
-			pruned = true
-			continue
+	if len(invalidFiles) > 0 {
+		kept := make([]RecentItem, 0, len(s.data.Recent))
+		prunedFiles := false
+		for _, item := range s.data.Recent {
+			if _, bad := invalidFiles[item.Path]; bad {
+				prunedFiles = true
+				continue
+			}
+			kept = append(kept, item)
 		}
-		kept = append(kept, item)
+		if prunedFiles {
+			s.data.Recent = kept
+			pruned = true
+		}
+	}
+	if len(invalidFolders) > 0 {
+		keptFolders := make([]RecentFolder, 0, len(s.data.RecentFolders))
+		prunedFolders := false
+		for _, folder := range s.data.RecentFolders {
+			if _, bad := invalidFolders[folder.Path]; bad {
+				prunedFolders = true
+				continue
+			}
+			keptFolders = append(keptFolders, folder)
+		}
+		if prunedFolders {
+			s.data.RecentFolders = keptFolders
+			pruned = true
+		}
 	}
 	if pruned {
-		s.data.Recent = kept
 		s.persistLocked()
 	}
 	return s.copyLocked()
@@ -433,6 +610,17 @@ func (s *PrefsStore) UpdatePatch(patch PrefsPatch) Prefs {
 	}
 	if patch.BgImageOpacity != nil {
 		s.data.BgImageOpacity = normalizeBgImageOpacity(*patch.BgImageOpacity)
+	}
+	if patch.SidebarSide != nil {
+		if side, ok := normalizeSidebarSide(*patch.SidebarSide); ok {
+			s.data.SidebarSide = side
+		}
+	}
+	if patch.SidebarWidth != nil {
+		s.data.SidebarWidth = normalizeSidebarWidth(*patch.SidebarWidth)
+	}
+	if patch.WebHistoryRetentionDays != nil && validWebHistoryRetentionDays(*patch.WebHistoryRetentionDays) {
+		s.data.WebHistoryRetentionDays = *patch.WebHistoryRetentionDays
 	}
 	s.persistLocked()
 	return s.copyLocked()
@@ -498,6 +686,64 @@ func (s *PrefsStore) RemoveRecent(path string, all bool) Prefs {
 	return s.copyLocked()
 }
 
+// AddRecentFolder records path at the top of RecentFolders (deduped by clean Path,
+// capped at maxRecentFolders) and persists the updated preferences.
+func (s *PrefsStore) AddRecentFolder(path string) {
+	if s == nil || path == "" {
+		return
+	}
+	clean := filepath.Clean(path)
+	name := filepath.Base(clean)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.reloadLocked()
+
+	folders := make([]RecentFolder, 0, len(s.data.RecentFolders)+1)
+	folders = append(folders, RecentFolder{
+		Path:     clean,
+		Name:     name,
+		OpenedAt: time.Now().UnixMilli(),
+	})
+	for _, f := range s.data.RecentFolders {
+		if f.Path == clean {
+			continue
+		}
+		folders = append(folders, f)
+		if len(folders) >= maxRecentFolders {
+			break
+		}
+	}
+	s.data.RecentFolders = folders
+	s.persistLocked()
+}
+
+// RemoveRecentFolder deletes either all recent folder entries (when all is true)
+// or entries matching path, persists, and returns a copy.
+func (s *PrefsStore) RemoveRecentFolder(path string, all bool) Prefs {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.reloadLocked()
+
+	if all {
+		s.data.RecentFolders = []RecentFolder{}
+	} else {
+		clean := ""
+		if path != "" {
+			clean = filepath.Clean(path)
+		}
+		kept := make([]RecentFolder, 0, len(s.data.RecentFolders))
+		for _, f := range s.data.RecentFolders {
+			if f.Path != path && (clean == "" || f.Path != clean) {
+				kept = append(kept, f)
+			}
+		}
+		s.data.RecentFolders = kept
+	}
+	s.persistLocked()
+	return s.copyLocked()
+}
+
 // RenameRecent updates any recent entry matching oldPath to newPath/newName,
 // drops any pre-existing duplicate of newPath, and persists the changes.
 func (s *PrefsStore) RenameRecent(oldPath, newPath, newName string) {
@@ -544,19 +790,25 @@ func (s *PrefsStore) RenameRecent(oldPath, newPath, newName string) {
 func (s *PrefsStore) copyLocked() Prefs {
 	recent := make([]RecentItem, len(s.data.Recent))
 	copy(recent, s.data.Recent)
+	recentFolders := make([]RecentFolder, len(s.data.RecentFolders))
+	copy(recentFolders, s.data.RecentFolders)
 	return Prefs{
-		Theme:          s.data.Theme,
-		Zoom:           s.data.Zoom,
-		ToolbarPos:     s.data.ToolbarPos,
-		MdBg:           s.data.MdBg,
-		MdWidth:        s.data.MdWidth,
-		UiStyle:        s.data.UiStyle,
-		UiFont:         s.data.UiFont,
-		MonoFont:       s.data.MonoFont,
-		BgOpacity:      s.data.BgOpacity,
-		BgImage:        s.data.BgImage,
-		BgImageOpacity: s.data.BgImageOpacity,
-		Recent:         recent,
+		Theme:                   s.data.Theme,
+		Zoom:                    s.data.Zoom,
+		ToolbarPos:              s.data.ToolbarPos,
+		MdBg:                    s.data.MdBg,
+		MdWidth:                 s.data.MdWidth,
+		UiStyle:                 s.data.UiStyle,
+		UiFont:                  s.data.UiFont,
+		MonoFont:                s.data.MonoFont,
+		BgOpacity:               s.data.BgOpacity,
+		BgImage:                 s.data.BgImage,
+		BgImageOpacity:          s.data.BgImageOpacity,
+		Recent:                  recent,
+		RecentFolders:           recentFolders,
+		SidebarSide:             s.data.SidebarSide,
+		SidebarWidth:            s.data.SidebarWidth,
+		WebHistoryRetentionDays: s.data.WebHistoryRetentionDays,
 	}
 }
 
@@ -571,6 +823,9 @@ func (s *PrefsStore) persistLocked() {
 	}
 	if s.data.Recent == nil {
 		s.data.Recent = []RecentItem{}
+	}
+	if s.data.RecentFolders == nil {
+		s.data.RecentFolders = []RecentFolder{}
 	}
 	b, err := json.MarshalIndent(s.data, "", "  ")
 	if err != nil {

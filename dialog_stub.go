@@ -12,6 +12,8 @@ import (
 
 func nativeOpenDialog() string { return "" }
 
+func nativeOpenFolderDialog() string { return "" }
+
 func nativeSaveDialog(string) string { return "" }
 
 func nativeOpenImageDialog() []string { return nil }
@@ -29,6 +31,8 @@ func nativeConvertImageToPNG(string) []byte { return nil }
 func nativeSetAppIcon() {}
 
 func nativeInitAppDelegate(func(string)) {}
+
+func nativeSetOpenURLHandler(func(string)) {}
 
 func nativeCreateWindow() unsafe.Pointer { return nil }
 
