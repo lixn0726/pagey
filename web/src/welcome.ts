@@ -306,6 +306,7 @@ function buildWelcomeRecentRowBase(cfg: {
   const trailing = makeEl("div", "w-recent-trailing");
   const timeEl = makeEl("span", "w-recent-time", formatRelativeTime(cfg.openedAt));
   const actionsEl = makeEl("div", "w-recent-actions");
+  actionsEl.onclick = (e) => e.stopPropagation();
 
   if (cfg.groupAction) {
     const groupAction = cfg.groupAction;
@@ -543,6 +544,7 @@ function buildWebDocRow(
   const trailing = makeEl("div", "w-recent-trailing");
   const timeEl = makeEl("span", "w-recent-time", formatRelativeTime(item.lastVisitedAt));
   const actionsEl = makeEl("div", "w-recent-actions");
+  actionsEl.onclick = (e) => e.stopPropagation();
 
   if (opts.onEditWebDoc) {
     const editBtn = makeEl("button", "w-recent-reveal");

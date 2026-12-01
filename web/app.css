@@ -2496,18 +2496,24 @@ html[data-theme="dark"] .w-meteor-head {
   align-items: center;
   justify-items: end;
   min-width: 52px;
-  height: 24px;
+  height: 26px;
 }
 
 .w-recent-time {
+  position: relative;
+  z-index: 0;
   grid-area: 1 / 1;
   font-size: var(--text-xs);
   color: var(--text-tertiary);
   font-variant-numeric: tabular-nums;
+  pointer-events: none;
+  user-select: none;
   transition: opacity 0.14s ease;
 }
 
 .w-recent-actions {
+  position: relative;
+  z-index: 1;
   grid-area: 1 / 1;
   display: inline-flex;
   align-items: center;
@@ -2519,8 +2525,8 @@ html[data-theme="dark"] .w-meteor-head {
 
 .w-recent-reveal,
 .w-recent-del {
-  width: 24px;
-  height: 24px;
+  width: 26px;
+  height: 26px;
   padding: 0;
   display: inline-flex;
   align-items: center;
