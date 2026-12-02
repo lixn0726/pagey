@@ -1048,7 +1048,8 @@ body[data-kind="none"] #fmt-bar,
 body[data-kind="none"] #bar,
 body[data-kind="none"]:not([data-split="1"]) #tabs,
 body[data-kind="none"]:not([data-split="1"]) #status,
-body[data-kind="none"] #outline-panel {
+body[data-kind="none"] #outline-panel,
+body[data-kind="none"] #outline-resizer {
   display: none;
 }
 
@@ -1082,7 +1083,8 @@ body:not([data-kind="text"]) #fmt-text {
 }
 
 body:not([data-kind="docx"]):not([data-kind="md"]):not([data-kind="text"]) .outline-only,
-body:not([data-kind="docx"]):not([data-kind="md"]):not([data-kind="text"]) #outline-panel {
+body:not([data-kind="docx"]):not([data-kind="md"]):not([data-kind="text"]) #outline-panel,
+body:not([data-kind="docx"]):not([data-kind="md"]):not([data-kind="text"]) #outline-resizer {
   display: none;
 }
 
@@ -1097,6 +1099,7 @@ body[data-kind="web"] #tabs,
 body[data-kind="web"] #fmt-dock,
 body[data-kind="web"] #fmt-bar,
 body[data-kind="web"] #outline-panel,
+body[data-kind="web"] #outline-resizer,
 body[data-kind="web"] #btn-toolbar,
 body[data-kind="web"] #btn-toolbar + .hsep,
 body[data-kind="web"] #btn-outline,
@@ -5420,8 +5423,10 @@ html[data-theme="dark"] .nested-state-badge.is-dirty {
 
 /* Outline Sidebar */
 #outline-panel {
-  flex: 0 0 236px;
-  width: 236px;
+  flex: 0 0 var(--outline-panel-w, 236px);
+  width: var(--outline-panel-w, 236px);
+  min-width: 160px;
+  max-width: 480px;
   min-height: 0;
   display: flex;
   flex-direction: column;
@@ -5544,8 +5549,8 @@ html[data-theme="dark"] .nested-state-badge.is-dirty {
   z-index: 4;
 }
 
-#folder-resizer {
-  order: 1;
+#folder-resizer,
+#outline-resizer {
   flex: 0 0 5px;
   width: 5px;
   background: var(--border);
@@ -5557,7 +5562,12 @@ html[data-theme="dark"] .nested-state-badge.is-dirty {
   transition: background 0.14s ease;
 }
 
-#folder-resizer::after {
+#folder-resizer {
+  order: 1;
+}
+
+#folder-resizer::after,
+#outline-resizer::after {
   content: "";
   position: absolute;
   top: 50%;
@@ -5573,12 +5583,16 @@ html[data-theme="dark"] .nested-state-badge.is-dirty {
 }
 
 #folder-resizer:hover,
-#folder-resizer.dragging {
+#folder-resizer.dragging,
+#outline-resizer:hover,
+#outline-resizer.dragging {
   background: var(--accent);
 }
 
 #folder-resizer:hover::after,
-#folder-resizer.dragging::after {
+#folder-resizer.dragging::after,
+#outline-resizer:hover::after,
+#outline-resizer.dragging::after {
   background: var(--accent-fg);
   opacity: 0.9;
   height: 36px;
@@ -5588,24 +5602,32 @@ html[data-theme="dark"] .nested-state-badge.is-dirty {
   order: 2;
 }
 
-#main {
+#outline-resizer {
   order: 3;
+}
+
+#main {
+  order: 4;
 }
 
 body[data-sidebar-side="right"] #outline-panel {
   order: 0;
 }
 
-body[data-sidebar-side="right"] #main {
+body[data-sidebar-side="right"] #outline-resizer {
   order: 1;
 }
 
-body[data-sidebar-side="right"] #folder-resizer {
+body[data-sidebar-side="right"] #main {
   order: 2;
 }
 
-body[data-sidebar-side="right"] #folder-sidebar {
+body[data-sidebar-side="right"] #folder-resizer {
   order: 3;
+}
+
+body[data-sidebar-side="right"] #folder-sidebar {
+  order: 4;
   border-right: none;
   border-left: 1px solid var(--border);
 }

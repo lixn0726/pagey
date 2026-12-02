@@ -179,6 +179,11 @@ import {
   type WritableExcerptKind,
 } from "./excerpt";
 import { openExcerptModal, type ExcerptBookUpdateResult } from "./excerptModal";
+import {
+  DEFAULT_OUTLINE_WIDTH,
+  bindOutlineResizer,
+  clampOutlineWidth,
+} from "./outlineResizer";
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 
@@ -256,6 +261,7 @@ const welcomeTheme = $<HTMLButtonElement>("welcome-theme");
 const btnStyle = $<HTMLButtonElement>("btn-style");
 const welcomeStyle = $<HTMLButtonElement>("welcome-style");
 const outlinePanel = $("outline-panel");
+const outlineResizerEl = $("outline-resizer");
 const outlineList = $("outline-list");
 const findHost = $("find-bar");
 const namebox = $<HTMLInputElement>("namebox");
@@ -2566,9 +2572,17 @@ function renderOutline(items: OutlineItem[]): void {
   outlineList.replaceChildren(frag);
 }
 
+function hideOutlineChrome(): void {
+  outlinePanel.classList.add("hidden");
+  outlineResizerEl.classList.add("hidden");
+  btnOutline.classList.remove("active");
+  document.body.dataset.outline = "0";
+}
+
 function setOutlineOpen(open: boolean): void {
   store.outlineOpen = open;
   outlinePanel.classList.toggle("hidden", !open);
+  outlineResizerEl.classList.toggle("hidden", !open);
   btnOutline.classList.toggle("active", open);
   document.body.dataset.outline = open ? "1" : "0";
   if (open) {
@@ -2585,6 +2599,7 @@ function setOutlineOpen(open: boolean): void {
     if (items) renderOutline(items);
   }
   syncToolbarClampLayout();
+  scheduleSidebarLayoutRefresh();
 }
 
 /* ---- unified workspace sidebar (files, folders, web) ---- */
@@ -3155,6 +3170,39 @@ const endFolderResizerSuspend = (): void => {
 window.addEventListener("pointerup", endFolderResizerSuspend);
 window.addEventListener("pointercancel", endFolderResizerSuspend);
 window.addEventListener("blur", endFolderResizerSuspend);
+
+const outlineResizer = bindOutlineResizer({
+  panelEl: outlinePanel,
+  resizerEl: outlineResizerEl,
+  workspaceEl,
+  initialWidth: DEFAULT_OUTLINE_WIDTH,
+  onDragStart: () => {
+    webTabMgr.setSuspendedReason("resizer", true);
+  },
+  onDragMove: () => {
+    webTabMgr.syncAllBounds();
+  },
+  onDragCancel: () => {
+    webTabMgr.setSuspendedReason("resizer", false);
+    syncToolbarClampLayout();
+    scheduleSidebarLayoutRefresh();
+  },
+  onResizeCommit: (width) => {
+    webTabMgr.setSuspendedReason("resizer", false);
+    const clamped = clampOutlineWidth(width);
+    store.prefs.outlineWidth = clamped;
+    syncToolbarClampLayout();
+    scheduleSidebarLayoutRefresh();
+    if (!EMBED_MODE) {
+      api
+        .setPrefs({ outlineWidth: clamped })
+        .then((p) => {
+          store.prefs = p;
+        })
+        .catch((e) => toast(errMsg(e), "error"));
+    }
+  },
+});
 
 function renderWebDocsSidebar(): void {
   const activeTab = getActiveTab();
@@ -6188,18 +6236,14 @@ function syncChrome(): void {
     if (!doc) {
       clearSelPanel();
       curDocxState = null;
-      outlinePanel.classList.add("hidden");
-      btnOutline.classList.remove("active");
-      document.body.dataset.outline = "0";
+      hideOutlineChrome();
       return;
     }
 
     if (doc.kind === "web") {
       clearSelPanel();
       curDocxState = null;
-      outlinePanel.classList.add("hidden");
-      btnOutline.classList.remove("active");
-      document.body.dataset.outline = "0";
+      hideOutlineChrome();
       return;
     }
 
@@ -6233,9 +6277,7 @@ function syncChrome(): void {
     }
 
     curDocxState = null;
-    outlinePanel.classList.add("hidden");
-    btnOutline.classList.remove("active");
-    document.body.dataset.outline = "0";
+    hideOutlineChrome();
     if (rt.sel && rt.sheet) {
       namebox.value = rangeName(...rt.sel);
       fxInput.value = rt.sheet.getCellValue(rt.sel[0], rt.sel[1]);
@@ -7497,9 +7539,7 @@ function welcome(): void {
   panesRt[1].paneEl.dataset.kind = "none";
   renderPaneHeader(panesRt[0], null, false);
   renderPaneHeader(panesRt[1], null, false);
-  outlinePanel.classList.add("hidden");
-  btnOutline.classList.remove("active");
-  document.body.dataset.outline = "0";
+  hideOutlineChrome();
   docTabsEl.innerHTML = "";
   clearSelPanel();
   renderWelcomeInto(panesRt[0].bodyEl, 0);
@@ -10154,6 +10194,9 @@ Promise.all([
     syncSidebarLists();
     renderWebDocsSidebar();
     applySidebarLayout();
+    outlineResizer.setWidth(
+      clampOutlineWidth(prefs.outlineWidth ?? DEFAULT_OUTLINE_WIDTH)
+    );
     applyTheme(prefs.theme, false);
     applyUiStyle(prefs.uiStyle === "ascii" ? "ascii" : "macos", false);
     applyZoom(prefs.zoom, false);

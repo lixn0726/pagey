@@ -384,7 +384,7 @@ func (s *server) handlePrefsGet(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.prefs.Get())
 }
 
-// POST /api/prefs {theme?, zoom?, toolbarPos?, mdBg?, mdWidth?, uiStyle?, uiFont?, monoFont?, bgOpacity?, bgImageOpacity?, sidebarSide?, sidebarWidth?, sidebarOpen?, sidebarMode?, webHistoryRetentionDays?} → Prefs
+// POST /api/prefs {theme?, zoom?, toolbarPos?, mdBg?, mdWidth?, uiStyle?, uiFont?, monoFont?, bgOpacity?, bgImageOpacity?, sidebarSide?, sidebarWidth?, outlineWidth?, sidebarOpen?, sidebarMode?, webHistoryRetentionDays?} → Prefs
 func (s *server) handlePrefsUpdate(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Theme                   *string  `json:"theme"`
@@ -399,6 +399,7 @@ func (s *server) handlePrefsUpdate(w http.ResponseWriter, r *http.Request) {
 		BgImageOpacity          *float64 `json:"bgImageOpacity"`
 		SidebarSide             *string  `json:"sidebarSide"`
 		SidebarWidth            *int     `json:"sidebarWidth"`
+		OutlineWidth            *int     `json:"outlineWidth"`
 		SidebarOpen             *bool    `json:"sidebarOpen"`
 		SidebarMode             *string  `json:"sidebarMode"`
 		WebHistoryRetentionDays *int     `json:"webHistoryRetentionDays"`
@@ -422,6 +423,7 @@ func (s *server) handlePrefsUpdate(w http.ResponseWriter, r *http.Request) {
 		BgImageOpacity:          body.BgImageOpacity,
 		SidebarSide:             body.SidebarSide,
 		SidebarWidth:            body.SidebarWidth,
+		OutlineWidth:            body.OutlineWidth,
 		SidebarOpen:             body.SidebarOpen,
 		SidebarMode:             body.SidebarMode,
 		WebHistoryRetentionDays: body.WebHistoryRetentionDays,

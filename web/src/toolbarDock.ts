@@ -75,7 +75,14 @@ function safeBounds(): SafeBounds {
 
   if (document.body.dataset.outline === "1") {
     const outlineRect = document.getElementById("outline-panel")?.getBoundingClientRect();
-    leftEdge = Math.max(leftEdge, outlineRect && outlineRect.width > 0 ? outlineRect.right : 236);
+    const resizerRect = document.getElementById("outline-resizer")?.getBoundingClientRect();
+    const outlineRight =
+      resizerRect && resizerRect.width > 0
+        ? resizerRect.right
+        : outlineRect && outlineRect.width > 0
+          ? outlineRect.right
+          : 236;
+    leftEdge = Math.max(leftEdge, outlineRight);
   }
 
   return {

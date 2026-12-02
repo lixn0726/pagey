@@ -146,6 +146,7 @@ export interface Prefs {
   bgImageOpacity?: number;
   sidebarSide?: SidebarSide;
   sidebarWidth?: number;
+  outlineWidth?: number;
   sidebarOpen?: boolean;
   sidebarMode?: SidebarMode;
   webHistoryRetentionDays?: WebHistoryRetentionDays;
@@ -287,6 +288,7 @@ export const setPrefs = (patch: {
   bgImageOpacity?: number;
   sidebarSide?: SidebarSide;
   sidebarWidth?: number;
+  outlineWidth?: number;
   sidebarOpen?: boolean;
   sidebarMode?: SidebarMode;
   webHistoryRetentionDays?: WebHistoryRetentionDays;

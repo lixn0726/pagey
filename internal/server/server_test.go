@@ -2654,3 +2654,49 @@ func TestOpenPathCanonicalizeAndHomeExpansion(t *testing.T) {
 		t.Fatalf("open relative path status=%d body=%s, want 400 path must be absolute", rec.Code, rec.Body.String())
 	}
 }
+
+func TestOutlineWidthPrefsPersistence(t *testing.T) {
+	dir := t.TempDir()
+	prefsPath := filepath.Join(dir, "prefs.json")
+	dist := fstest.MapFS{"index.html": {Data: []byte("ok")}}
+	h := newWithPrefs(dist, true, nil, Hooks{}, prefsPath)
+
+	postWidth := func(w int) Prefs {
+		rec := doJSONReq(t, h, http.MethodPost, "/api/prefs", map[string]any{"outlineWidth": w})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST /api/prefs outlineWidth=%d status=%d: %s", w, rec.Code, rec.Body.String())
+		}
+		var out Prefs
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	if got := postWidth(100); got.OutlineWidth != 160 {
+		t.Fatalf("outlineWidth=100 clamped to %d, want 160", got.OutlineWidth)
+	}
+	if got := postWidth(999); got.OutlineWidth != 480 {
+		t.Fatalf("outlineWidth=999 clamped to %d, want 480", got.OutlineWidth)
+	}
+	if got := postWidth(310); got.OutlineWidth != 310 {
+		t.Fatalf("outlineWidth=310 got %d, want 310", got.OutlineWidth)
+	}
+
+	hReloaded := newWithPrefs(dist, true, nil, Hooks{}, prefsPath)
+	rec := doJSONReq(t, hReloaded, http.MethodGet, "/api/prefs", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("reloaded GET /api/prefs status=%d: %s", rec.Code, rec.Body.String())
+	}
+	var reloaded Prefs
+	if err := json.Unmarshal(rec.Body.Bytes(), &reloaded); err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.OutlineWidth != 310 {
+		t.Fatalf("reloaded OutlineWidth=%d, want 310", reloaded.OutlineWidth)
+	}
+
+	if got := postWidth(0); got.OutlineWidth != 0 {
+		t.Fatalf("outlineWidth=0 got %d, want 0", got.OutlineWidth)
+	}
+}

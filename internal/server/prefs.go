@@ -31,6 +31,8 @@ const (
 	maxGroupedRecentFolders        = 200
 	minSidebarWidth                = 180
 	maxSidebarWidth                = 480
+	minOutlineWidth                = 160
+	maxOutlineWidth                = 480
 	defaultWebHistoryRetentionDays = 7
 	configDirName                  = "pagey"
 	legacyConfigDirName            = "goffice"
@@ -81,6 +83,7 @@ type Prefs struct {
 	RecentFolderGroups      []RecentDocGroup `json:"recentFolderGroups"`                // never nil in JSON (use []RecentDocGroup{})
 	SidebarSide             string           `json:"sidebarSide,omitempty"`             // "" | "left" | "right"
 	SidebarWidth            int              `json:"sidebarWidth,omitempty"`            // 0 (default 248) or 180..480
+	OutlineWidth            int              `json:"outlineWidth,omitempty"`            // 0 (default 236) or 160..480
 	SidebarOpen             bool             `json:"sidebarOpen,omitempty"`             // persisted sidebar open state
 	SidebarMode             string           `json:"sidebarMode,omitempty"`             // "" | "files" | "folders" | "web"
 	WebHistoryRetentionDays int              `json:"webHistoryRetentionDays,omitempty"` // 3 or 7, default 7
@@ -104,6 +107,7 @@ type PrefsPatch struct {
 	BgImageOpacity          *float64
 	SidebarSide             *string
 	SidebarWidth            *int
+	OutlineWidth            *int
 	SidebarOpen             *bool
 	SidebarMode             *string
 	WebHistoryRetentionDays *int
@@ -236,17 +240,25 @@ func normalizeSidebarSide(side string) (string, bool) {
 	}
 }
 
-func normalizeSidebarWidth(w int) int {
+func clampWidthOrZero(w, minW, maxW int) int {
 	if w <= 0 {
 		return 0
 	}
-	if w < minSidebarWidth {
-		return minSidebarWidth
+	if w < minW {
+		return minW
 	}
-	if w > maxSidebarWidth {
-		return maxSidebarWidth
+	if w > maxW {
+		return maxW
 	}
 	return w
+}
+
+func normalizeSidebarWidth(w int) int {
+	return clampWidthOrZero(w, minSidebarWidth, maxSidebarWidth)
+}
+
+func normalizeOutlineWidth(w int) int {
+	return clampWidthOrZero(w, minOutlineWidth, maxOutlineWidth)
 }
 
 func normalizeSidebarMode(mode string) (string, bool) {
@@ -556,6 +568,7 @@ func normalizePrefs(p *Prefs) {
 	}
 	p.SidebarSide, _ = normalizeSidebarSide(p.SidebarSide)
 	p.SidebarWidth = normalizeSidebarWidth(p.SidebarWidth)
+	p.OutlineWidth = normalizeOutlineWidth(p.OutlineWidth)
 	p.SidebarMode, _ = normalizeSidebarMode(p.SidebarMode)
 	p.WebHistoryRetentionDays = normalizeWebHistoryRetentionDays(p.WebHistoryRetentionDays)
 	p.ExcerptBookPath, _ = normalizeExcerptBookPath(p.ExcerptBookPath)
@@ -863,6 +876,9 @@ func (s *PrefsStore) UpdatePatch(patch PrefsPatch) Prefs {
 	}
 	if patch.SidebarWidth != nil {
 		s.data.SidebarWidth = normalizeSidebarWidth(*patch.SidebarWidth)
+	}
+	if patch.OutlineWidth != nil {
+		s.data.OutlineWidth = normalizeOutlineWidth(*patch.OutlineWidth)
 	}
 	if patch.SidebarOpen != nil {
 		s.data.SidebarOpen = *patch.SidebarOpen
@@ -1388,6 +1404,7 @@ func (s *PrefsStore) copyLocked() Prefs {
 		RecentFolderGroups:      recentFolderGroups,
 		SidebarSide:             s.data.SidebarSide,
 		SidebarWidth:            s.data.SidebarWidth,
+		OutlineWidth:            s.data.OutlineWidth,
 		SidebarOpen:             s.data.SidebarOpen,
 		SidebarMode:             s.data.SidebarMode,
 		WebHistoryRetentionDays: s.data.WebHistoryRetentionDays,
