@@ -20,6 +20,7 @@ import {
   isHttpOrMailtoUrl,
   renderBlock,
 } from "./mdDomRenderer";
+import type { MdOpenLinkOptions } from "./mdLinks";
 import { syncPaperSelectionHighlight } from "./paperSelection";
 
 export interface MdVirtualPreviewOptions {
@@ -29,6 +30,7 @@ export interface MdVirtualPreviewOptions {
   resolveImg: (raw: string) => string;
   onCopyCode?: (code: string) => void;
   onFlash?: (el: HTMLElement) => void;
+  onOpenLink?: (href: string, opts?: MdOpenLinkOptions) => void;
 }
 
 export interface MdVirtualPreview {
@@ -475,7 +477,22 @@ export function createMdVirtualPreview(opts: MdVirtualPreviewOptions): MdVirtual
     }
   }
 
+  function closestAnchor(target: EventTarget | null): HTMLAnchorElement | null {
+    const el =
+      target instanceof Element
+        ? target
+        : target instanceof Node
+          ? target.parentElement
+          : null;
+    const a = el?.closest("a") ?? null;
+    return a && paper.contains(a) ? a : null;
+  }
+
   function onMouseDown(e: MouseEvent): void {
+    if (e.button === 0 && (e.metaKey || e.ctrlKey) && closestAnchor(e.target)) {
+      e.preventDefault();
+      return;
+    }
     const target = e.target as Element | null;
     if (!target) return;
     const copyBtn = target.closest("button.md-code-copy") as HTMLButtonElement | null;
@@ -500,15 +517,19 @@ export function createMdVirtualPreview(opts: MdVirtualPreviewOptions): MdVirtual
   }
 
   function onClick(e: MouseEvent): void {
-    const target = e.target as Element | null;
-    if (!target) return;
-    const a = target.closest("a");
-    if (a && paper.contains(a)) {
+    const a = closestAnchor(e.target);
+    if (a) {
       e.preventDefault();
       if (e.metaKey || e.ctrlKey) {
-        const safe = sanitizeMdUrl(a.getAttribute("href") ?? "");
-        if (safe !== "" && isHttpOrMailtoUrl(safe)) {
-          window.open(safe, "_blank", "noopener,noreferrer");
+        const rawHref = (a.getAttribute("href") ?? "").trim();
+        if (!rawHref) return;
+        if (opts.onOpenLink) {
+          opts.onOpenLink(rawHref, { inSplit: e.altKey });
+        } else {
+          const safe = sanitizeMdUrl(rawHref);
+          if (safe !== "" && isHttpOrMailtoUrl(safe)) {
+            window.open(safe, "_blank", "noopener,noreferrer");
+          }
         }
       }
     }

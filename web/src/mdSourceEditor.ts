@@ -22,6 +22,7 @@ import {
   highlightActiveLine,
   keymap,
 } from "@codemirror/view";
+import { findMarkdownLinkAtLineOffset, type MdOpenLinkOptions } from "./mdLinks";
 
 export interface MdSourceLineInfo {
   number: number;
@@ -39,6 +40,7 @@ export interface MdSourceEditorOptions {
   onScroll?(): void;
   onPasteImageFiles?(files: File[]): void;
   onKeyDown?(e: KeyboardEvent): boolean;
+  onOpenLink?(href: string, opts?: MdOpenLinkOptions): void;
 }
 
 export interface MdSourceEditor {
@@ -83,6 +85,7 @@ export interface MdSourceEditor {
   replace(index: number, replacement: string): number;
   replaceAll(replacement: string): number;
   clearFind(): void;
+  getLinkAtCoords(x: number, y: number): string | null;
   destroy(): void;
 }
 
@@ -468,6 +471,17 @@ export function createMdSourceEditor(
       ...filteredDefaultKeymap,
     ]),
     EditorView.domEventHandlers({
+      mousedown(e) {
+        if (e.button === 0 && (e.metaKey || e.ctrlKey) && opts.onOpenLink) {
+          const href = getLinkAtCoords(e.clientX, e.clientY);
+          if (href) {
+            e.preventDefault();
+            opts.onOpenLink(href, { inSplit: e.altKey });
+            return true;
+          }
+        }
+        return false;
+      },
       paste(e) {
         const files = extractPasteImageFiles(e.clipboardData);
         if (files.length > 0 && opts.onPasteImageFiles) {
@@ -513,6 +527,14 @@ export function createMdSourceEditor(
     if (!destroyed) opts.onScroll?.();
   };
   view.scrollDOM.addEventListener("scroll", onScroll);
+
+  function getLinkAtCoords(x: number, y: number): string | null {
+    if (destroyed) return null;
+    const pos = view.posAtCoords({ x, y });
+    if (pos === null) return null;
+    const line = view.state.doc.lineAt(pos);
+    return findMarkdownLinkAtLineOffset(line.text, pos - line.from);
+  }
 
   function clampPos(pos: number): number {
     return Math.max(0, Math.min(pos, view.state.doc.length));
@@ -794,6 +816,8 @@ export function createMdSourceEditor(
       findStarts = [];
       applyFindState([], 0, -1);
     },
+
+    getLinkAtCoords,
 
     destroy(): void {
       if (destroyed) return;

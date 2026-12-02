@@ -340,10 +340,16 @@ func (s *server) openPath(w http.ResponseWriter, path string) {
 		writeErrMsg(w, http.StatusBadRequest, "missing path")
 		return
 	}
+	if !s.embedMode && strings.HasPrefix(path, "~/") {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			path = filepath.Join(home, filepath.FromSlash(path[2:]))
+		}
+	}
 	if !filepath.IsAbs(path) {
 		writeErrMsg(w, http.StatusBadRequest, "path must be absolute")
 		return
 	}
+	path = filepath.Clean(path)
 	if !s.checkPath(w, path, false) {
 		return
 	}
@@ -378,7 +384,7 @@ func (s *server) handlePrefsGet(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.prefs.Get())
 }
 
-// POST /api/prefs {theme?, zoom?, toolbarPos?, mdBg?, mdWidth?, uiStyle?, uiFont?, monoFont?, bgOpacity?, bgImageOpacity?, sidebarSide?, sidebarWidth?, webHistoryRetentionDays?} → Prefs
+// POST /api/prefs {theme?, zoom?, toolbarPos?, mdBg?, mdWidth?, uiStyle?, uiFont?, monoFont?, bgOpacity?, bgImageOpacity?, sidebarSide?, sidebarWidth?, sidebarOpen?, sidebarMode?, webHistoryRetentionDays?} → Prefs
 func (s *server) handlePrefsUpdate(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Theme                   *string  `json:"theme"`
@@ -393,6 +399,8 @@ func (s *server) handlePrefsUpdate(w http.ResponseWriter, r *http.Request) {
 		BgImageOpacity          *float64 `json:"bgImageOpacity"`
 		SidebarSide             *string  `json:"sidebarSide"`
 		SidebarWidth            *int     `json:"sidebarWidth"`
+		SidebarOpen             *bool    `json:"sidebarOpen"`
+		SidebarMode             *string  `json:"sidebarMode"`
 		WebHistoryRetentionDays *int     `json:"webHistoryRetentionDays"`
 		ExcerptBookPath         *string  `json:"excerptBookPath"`
 		ExcerptPlainText        *bool    `json:"excerptPlainText"`
@@ -414,6 +422,8 @@ func (s *server) handlePrefsUpdate(w http.ResponseWriter, r *http.Request) {
 		BgImageOpacity:          body.BgImageOpacity,
 		SidebarSide:             body.SidebarSide,
 		SidebarWidth:            body.SidebarWidth,
+		SidebarOpen:             body.SidebarOpen,
+		SidebarMode:             body.SidebarMode,
 		WebHistoryRetentionDays: body.WebHistoryRetentionDays,
 		ExcerptBookPath:         body.ExcerptBookPath,
 		ExcerptPlainText:        body.ExcerptPlainText,

@@ -92,6 +92,7 @@ export type ThemeMode = "system" | "light" | "dark";
 export type ToolbarPos = "top" | "bottom" | "left" | "right";
 export type UiStyle = "macos" | "ascii";
 export type SidebarSide = "left" | "right";
+export type SidebarMode = "files" | "folders" | "web";
 
 export interface RecentItem {
   path: string;
@@ -145,6 +146,8 @@ export interface Prefs {
   bgImageOpacity?: number;
   sidebarSide?: SidebarSide;
   sidebarWidth?: number;
+  sidebarOpen?: boolean;
+  sidebarMode?: SidebarMode;
   webHistoryRetentionDays?: WebHistoryRetentionDays;
   excerptBookPath?: string;
   defaultExcerptBookPath?: string;
@@ -284,6 +287,8 @@ export const setPrefs = (patch: {
   bgImageOpacity?: number;
   sidebarSide?: SidebarSide;
   sidebarWidth?: number;
+  sidebarOpen?: boolean;
+  sidebarMode?: SidebarMode;
   webHistoryRetentionDays?: WebHistoryRetentionDays;
   excerptBookPath?: string;
   excerptPlainText?: boolean;

@@ -1,5 +1,26 @@
-import type { FolderEntry, FolderListing, RecentFolder, SidebarSide } from "./api";
-import { badgeKind, iconForBadgeKind } from "./recent";
+import type {
+  FolderEntry,
+  FolderListing,
+  RecentFolder,
+  RecentFolderGroup,
+  SidebarSide,
+  WebGroupColor,
+} from "./api";
+import {
+  buildGroupMenuItems,
+  createGroupBadgeEl,
+  makeItemActionBtn,
+  makeSidebarIconBtn,
+  renderSidebarEmptyState,
+  setSidebarElHidden,
+} from "./filesSidebar";
+import {
+  GROUP_FILTER_ALL,
+  createGroupStrip,
+  filterItemsByGroup,
+  resolveEffectiveGroupFilter,
+} from "./groupStrip";
+import { badgeKind, formatDir, formatRelativeTime, iconForBadgeKind } from "./recent";
 import { ICONS, openMenu, type MenuItem } from "./ui";
 
 export const DEFAULT_SIDEBAR_WIDTH = 248;
@@ -124,6 +145,7 @@ export interface FolderSidebarSyncState {
 
 export interface FolderSidebarOpts {
   sidebarEl: HTMLElement;
+  hostSidebarEl?: HTMLElement;
   resizerEl: HTMLElement;
   workspaceEl: HTMLElement;
   onOpenFile: (path: string, inSplit?: boolean) => void;
@@ -131,17 +153,30 @@ export interface FolderSidebarOpts {
   onSelectRecentFolder: (path: string) => void;
   onRefresh: () => void;
   onCloseFolder: () => void;
-  onCloseSidebar: () => void;
-  onToggleSide: () => void;
   onReveal: (path: string, isDir: boolean) => void;
   onCopyPath: (path: string, isDir: boolean) => void;
   onResizeEnd: (width: number) => void;
   onLayoutChange?: () => void;
+  onSetFolderGroup?: (path: string, groupId: string) => void;
+  onRemoveRecentFolder?: (path: string) => void;
+  onClearRecentFolders?: () => void;
+  onCreateGroup?: () => void;
+  onRenameGroup?: (group: RecentFolderGroup) => void;
+  onRecolorGroup?: (group: RecentFolderGroup, color: WebGroupColor) => void;
+  onDeleteGroup?: (group: RecentFolderGroup) => void;
 }
 
 export interface FolderSidebarHandle {
-  setListing(listing: FolderListing | null, recentFolders: RecentFolder[]): void;
-  setRecentFolders(recentFolders: RecentFolder[]): void;
+  setListing(
+    listing: FolderListing | null,
+    recentFolders: RecentFolder[],
+    folderGroups?: RecentFolderGroup[]
+  ): void;
+  setRecentFolders(
+    recentFolders: RecentFolder[],
+    folderGroups?: RecentFolderGroup[]
+  ): void;
+  showOverview(): void;
   setSide(side: SidebarSide): void;
   setWidth(width: number): void;
   setOpen(open: boolean): void;
@@ -150,28 +185,14 @@ export interface FolderSidebarHandle {
   destroy(): void;
 }
 
-function makeIconBtn(iconSvg: string, tip: string, onClick: () => void): HTMLButtonElement {
-  const btn = document.createElement("button");
-  btn.type = "button";
-  btn.className = "fs-icon-btn";
-  btn.title = tip;
-  btn.dataset.tip = tip;
-  btn.setAttribute("aria-label", tip);
-  btn.innerHTML = iconSvg;
-  btn.onclick = onClick;
-  return btn;
-}
-
-function setHidden(el: HTMLElement, hidden: boolean): void {
-  el.classList.toggle("hidden", hidden);
-  el.hidden = hidden;
-}
-
 export function createFolderSidebar(opts: FolderSidebarOpts): FolderSidebarHandle {
   const { sidebarEl, resizerEl, workspaceEl } = opts;
 
   let currentListing: FolderListing | null = null;
   let recentFoldersList: RecentFolder[] = [];
+  let folderGroupsList: RecentFolderGroup[] = [];
+  let viewMode: "overview" | "tree" = "overview";
+  let selectedGroupId = GROUP_FILTER_ALL;
   let currentSide: SidebarSide = "left";
   let currentWidth = DEFAULT_SIDEBAR_WIDTH;
   let query = "";
@@ -181,6 +202,7 @@ export function createFolderSidebar(opts: FolderSidebarOpts): FolderSidebarHandl
     openPaths: new Set(),
     dirtyPaths: new Set(),
   };
+  let groupStripHandle: { el: HTMLElement; destroy: () => void } | null = null;
   let destroyed = false;
 
   /* ---- Drag state ---- */
@@ -191,8 +213,32 @@ export function createFolderSidebar(opts: FolderSidebarOpts): FolderSidebarHandl
   /* ---- DOM skeleton ---- */
   sidebarEl.innerHTML = "";
 
-  const headEl = document.createElement("div");
-  headEl.className = "fs-head";
+  const subheadEl = document.createElement("div");
+  subheadEl.className = "sb-subhead";
+
+  /* Overview primary button */
+  const openFolderBtn = document.createElement("button");
+  openFolderBtn.type = "button";
+  openFolderBtn.className = "sb-primary-btn";
+  openFolderBtn.title = "打开文件夹 (⌥⌘O)";
+  openFolderBtn.dataset.tip = "打开文件夹 (⌥⌘O)";
+
+  const openFolderIcon = document.createElement("span");
+  openFolderIcon.className = "sb-primary-btn-icon";
+  openFolderIcon.innerHTML = ICONS.plus;
+
+  const openFolderLabel = document.createElement("span");
+  openFolderLabel.textContent = "打开文件夹 (⌥⌘O)";
+  openFolderBtn.append(openFolderIcon, openFolderLabel);
+  openFolderBtn.onclick = () => opts.onOpenFolderDialog();
+
+  /* Tree controls */
+  const backBtn = makeSidebarIconBtn(
+    ICONS.chevronLeft,
+    "返回文件夹列表",
+    () => showOverviewInternal(),
+    "sb-back-btn"
+  );
 
   const folderBtn = document.createElement("button");
   folderBtn.type = "button";
@@ -215,15 +261,14 @@ export function createFolderSidebar(opts: FolderSidebarOpts): FolderSidebarHandl
 
   folderBtn.append(folderBtnIcon, folderNameEl, folderChevron);
 
-  const actionsEl = document.createElement("div");
-  actionsEl.className = "fs-head-actions";
+  const treeActionsEl = document.createElement("div");
+  treeActionsEl.className = "sb-subhead-actions";
+  const refreshBtn = makeSidebarIconBtn(ICONS.refresh, "刷新文件夹", () => opts.onRefresh());
+  treeActionsEl.appendChild(refreshBtn);
 
-  const refreshBtn = makeIconBtn(ICONS.refresh, "刷新文件夹", () => opts.onRefresh());
-  const toggleSideBtn = makeIconBtn(ICONS.sidebarRight, "移至右侧", () => opts.onToggleSide());
-  const closeBtn = makeIconBtn(ICONS.close, "收起侧边栏 (⌘\\)", () => opts.onCloseSidebar());
-  actionsEl.append(refreshBtn, toggleSideBtn, closeBtn);
-  headEl.append(folderBtn, actionsEl);
+  subheadEl.append(openFolderBtn, backBtn, folderBtn, treeActionsEl);
 
+  /* Shared search */
   const searchWrap = document.createElement("div");
   searchWrap.className = "fs-search-wrap";
 
@@ -234,10 +279,10 @@ export function createFolderSidebar(opts: FolderSidebarOpts): FolderSidebarHandl
   const searchInput = document.createElement("input");
   searchInput.type = "text";
   searchInput.className = "fs-search-input";
-  searchInput.placeholder = "搜索文档…";
+  searchInput.placeholder = "搜索文件夹名、路径或分组…";
   searchInput.autocomplete = "off";
   searchInput.spellcheck = false;
-  searchInput.setAttribute("aria-label", "搜索文档");
+  searchInput.setAttribute("aria-label", "搜索文件夹");
 
   const searchClearBtn = document.createElement("button");
   searchClearBtn.type = "button";
@@ -250,6 +295,24 @@ export function createFolderSidebar(opts: FolderSidebarOpts): FolderSidebarHandl
 
   searchWrap.append(searchIcon, searchInput, searchClearBtn, countEl);
 
+  /* Overview elements */
+  const groupStripWrap = document.createElement("div");
+  groupStripWrap.className = "sb-group-strip-wrap";
+
+  const overviewListEl = document.createElement("div");
+  overviewListEl.className = "sb-list";
+
+  const footEl = document.createElement("div");
+  footEl.className = "sb-foot";
+
+  const clearBtn = document.createElement("button");
+  clearBtn.type = "button";
+  clearBtn.className = "sb-clear-btn";
+  clearBtn.textContent = "清空历史文件夹";
+  clearBtn.onclick = () => opts.onClearRecentFolders?.();
+  footEl.appendChild(clearBtn);
+
+  /* Tree elements */
   const truncBanner = document.createElement("div");
   truncBanner.className = "fs-trunc-banner";
 
@@ -257,17 +320,65 @@ export function createFolderSidebar(opts: FolderSidebarOpts): FolderSidebarHandl
   treeEl.className = "fs-tree";
   treeEl.setAttribute("role", "tree");
 
-  sidebarEl.append(headEl, searchWrap, truncBanner, treeEl);
+  sidebarEl.append(
+    subheadEl,
+    searchWrap,
+    groupStripWrap,
+    overviewListEl,
+    footEl,
+    truncBanner,
+    treeEl
+  );
+
+  function destroyGroupStrip(): void {
+    if (groupStripHandle) {
+      groupStripHandle.destroy();
+      groupStripHandle = null;
+    }
+    groupStripWrap.innerHTML = "";
+  }
+
+  function showOverviewInternal(): void {
+    viewMode = "overview";
+    query = "";
+    searchInput.value = "";
+    renderAll();
+  }
+
+  function enterFolderFromOverview(folderPath: string): void {
+    if (currentListing && folderPath === currentListing.path) {
+      viewMode = "tree";
+      query = "";
+      searchInput.value = "";
+      renderAll();
+      scrollActiveIntoView();
+      return;
+    }
+    opts.onSelectRecentFolder(folderPath);
+  }
 
   /* ---- Rendering ---- */
   function renderHeader(): void {
+    const isOverview = viewMode === "overview";
     const hasListing = currentListing !== null;
+
+    setSidebarElHidden(openFolderBtn, !isOverview);
+    setSidebarElHidden(backBtn, isOverview);
+    setSidebarElHidden(folderBtn, isOverview);
+    setSidebarElHidden(treeActionsEl, isOverview);
+
     folderNameEl.textContent = currentListing ? currentListing.name : "未打开文件夹";
     folderBtn.title = currentListing ? `${currentListing.path}\n切换文件夹` : "切换文件夹";
     refreshBtn.disabled = !hasListing;
-    setHidden(searchClearBtn, query === "");
-    setHidden(countEl, !hasListing);
-    if (currentListing) {
+
+    searchInput.placeholder = isOverview
+      ? "搜索文件夹名、路径或分组…"
+      : "搜索文档…";
+    searchInput.setAttribute("aria-label", isOverview ? "搜索文件夹" : "搜索文档");
+    setSidebarElHidden(searchClearBtn, query === "");
+    setSidebarElHidden(countEl, isOverview || !hasListing);
+
+    if (!isOverview && currentListing) {
       countEl.textContent = currentListing.truncated
         ? `${currentListing.fileCount}+`
         : String(currentListing.fileCount);
@@ -275,42 +386,229 @@ export function createFolderSidebar(opts: FolderSidebarOpts): FolderSidebarHandl
       countEl.textContent = "";
     }
 
-    const showTrunc = Boolean(currentListing?.truncated);
-    setHidden(truncBanner, !showTrunc);
-    truncBanner.textContent = showTrunc && currentListing
-      ? `文件较多，仅展示前 ${currentListing.fileCount} 个支持文档`
-      : "";
+    const showTrunc = !isOverview && Boolean(currentListing?.truncated);
+    setSidebarElHidden(truncBanner, !showTrunc);
+    truncBanner.textContent =
+      showTrunc && currentListing
+        ? `文件较多，仅展示前 ${currentListing.fileCount} 个支持文档`
+        : "";
   }
 
-  function renderEmptyState(
-    iconSvg: string,
-    message: string,
-    ctaLabel?: string,
-    onCta?: () => void
-  ): void {
-    const empty = document.createElement("div");
-    empty.className = "fs-empty";
+  function renderGroupStrip(): void {
+    destroyGroupStrip();
+    if (viewMode !== "overview") {
+      setSidebarElHidden(groupStripWrap, true);
+      return;
+    }
+    if (recentFoldersList.length === 0 && folderGroupsList.length === 0) {
+      setSidebarElHidden(groupStripWrap, true);
+      return;
+    }
+    setSidebarElHidden(groupStripWrap, false);
+    selectedGroupId = resolveEffectiveGroupFilter(selectedGroupId, folderGroupsList);
+    groupStripHandle = createGroupStrip({
+      groups: folderGroupsList,
+      items: recentFoldersList,
+      selectedGroupId,
+      compact: true,
+      onSelect: (gid) => {
+        selectedGroupId = gid;
+        renderGroupStrip();
+        renderOverviewList();
+      },
+      onCreateGroup: opts.onCreateGroup,
+      onRenameGroup: opts.onRenameGroup,
+      onRecolorGroup: opts.onRecolorGroup,
+      onDeleteGroup: opts.onDeleteGroup,
+    });
+    groupStripWrap.appendChild(groupStripHandle.el);
+  }
 
-    const icon = document.createElement("span");
-    icon.className = "fs-empty-icon";
-    icon.innerHTML = iconSvg;
+  function buildFolderRow(
+    rf: RecentFolder,
+    groupById: Map<string, RecentFolderGroup>
+  ): HTMLElement {
+    const isActive = rf.path === currentListing?.path;
+    const group = rf.groupId ? groupById.get(rf.groupId) : undefined;
 
-    const msg = document.createElement("div");
-    msg.className = "fs-empty-msg";
-    msg.textContent = message;
+    const row = document.createElement("div");
+    row.className = "sb-item-row" + (isActive ? " is-active" : "");
+    row.setAttribute("role", "button");
+    row.tabIndex = 0;
+    row.dataset.path = rf.path;
+    row.title = rf.path;
+    row.setAttribute("aria-selected", String(isActive));
 
-    empty.append(icon, msg);
+    const iconEl = document.createElement("span");
+    iconEl.className = "sb-item-icon w-file-icon folder";
+    iconEl.innerHTML = isActive ? ICONS.folderOpen : ICONS.folder;
 
-    if (ctaLabel && onCta) {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "fs-empty-btn";
-      btn.textContent = ctaLabel;
-      btn.onclick = onCta;
-      empty.appendChild(btn);
+    const infoEl = document.createElement("div");
+    infoEl.className = "sb-item-info";
+
+    const topEl = document.createElement("div");
+    topEl.className = "sb-item-top";
+
+    const nameEl = document.createElement("span");
+    nameEl.className = "sb-item-name";
+    nameEl.textContent = rf.name;
+    topEl.appendChild(nameEl);
+
+    if (isActive) {
+      const openTag = document.createElement("span");
+      openTag.className = "recent-open-tag";
+      openTag.textContent = "已打开";
+      topEl.appendChild(openTag);
     }
 
-    treeEl.appendChild(empty);
+    const badgeEl = document.createElement("span");
+    badgeEl.className = "w-badge folder";
+    badgeEl.textContent = "FOLDER";
+    topEl.appendChild(badgeEl);
+
+    const actionsEl = document.createElement("div");
+    actionsEl.className = "sb-item-actions";
+    actionsEl.onclick = (e) => e.stopPropagation();
+
+    const groupBtn = makeItemActionBtn(ICONS.tag, "设置分组", (btn) => {
+      openMenu(
+        btn,
+        buildGroupMenuItems(
+          rf.groupId,
+          folderGroupsList,
+          (gid) => opts.onSetFolderGroup?.(rf.path, gid),
+          opts.onCreateGroup
+        ),
+        { trigger: btn }
+      );
+    });
+    const revealBtn = makeItemActionBtn(ICONS.reveal, "在 Finder 中显示", () =>
+      opts.onReveal(rf.path, true)
+    );
+    const removeBtn = makeItemActionBtn(
+      ICONS.close,
+      "从历史中移除",
+      () => opts.onRemoveRecentFolder?.(rf.path),
+      { danger: true }
+    );
+
+    actionsEl.append(groupBtn, revealBtn, removeBtn);
+
+    const subEl = document.createElement("div");
+    subEl.className = "sb-item-sub";
+    if (group) {
+      subEl.appendChild(createGroupBadgeEl(group));
+    }
+
+    const pathEl = document.createElement("span");
+    pathEl.className = "sb-item-path";
+    pathEl.textContent = formatDir(rf.path);
+    pathEl.title = rf.path;
+
+    const timeEl = document.createElement("span");
+    timeEl.className = "sb-item-time";
+    timeEl.textContent = formatRelativeTime(rf.openedAt);
+
+    subEl.append(pathEl, timeEl);
+
+    infoEl.append(topEl, subEl);
+    row.append(iconEl, infoEl, actionsEl);
+
+    row.onclick = () => enterFolderFromOverview(rf.path);
+    row.onkeydown = (e) => {
+      if (e.key !== "Enter" && e.key !== " ") return;
+      if (e.target !== row && e.target instanceof Element && e.target.closest("button")) {
+        return;
+      }
+      e.preventDefault();
+      enterFolderFromOverview(rf.path);
+    };
+    row.oncontextmenu = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      openMenu({ x: e.clientX, y: e.clientY }, [
+        {
+          label: "打开文件夹",
+          icon: ICONS.folderOpen,
+          onSelect: () => enterFolderFromOverview(rf.path),
+        },
+        {
+          label: "在 Finder 中显示",
+          icon: ICONS.reveal,
+          onSelect: () => opts.onReveal(rf.path, true),
+        },
+        {
+          label: "复制文件夹路径",
+          icon: ICONS.copy,
+          onSelect: () => opts.onCopyPath(rf.path, true),
+        },
+        {
+          label: "归类到分组",
+          icon: ICONS.tag,
+          children: buildGroupMenuItems(
+            rf.groupId,
+            folderGroupsList,
+            (gid) => opts.onSetFolderGroup?.(rf.path, gid),
+            opts.onCreateGroup
+          ),
+        },
+        { type: "sep" },
+        {
+          label: "从最近列表中移除",
+          icon: ICONS.trash,
+          danger: true,
+          onSelect: () => opts.onRemoveRecentFolder?.(rf.path),
+        },
+      ]);
+    };
+
+    return row;
+  }
+
+  function renderOverviewList(): void {
+    overviewListEl.innerHTML = "";
+    clearBtn.disabled = recentFoldersList.length === 0;
+
+    if (recentFoldersList.length === 0) {
+      renderSidebarEmptyState(
+        overviewListEl,
+        ICONS.folderOpen,
+        "暂无历史文件夹",
+        "打开文件夹…",
+        opts.onOpenFolderDialog
+      );
+      return;
+    }
+
+    const effectiveGroupId = resolveEffectiveGroupFilter(selectedGroupId, folderGroupsList);
+    const groupFiltered = filterItemsByGroup(
+      recentFoldersList,
+      effectiveGroupId,
+      folderGroupsList
+    );
+    const groupById = new Map(folderGroupsList.map((g) => [g.id, g]));
+    const q = query.trim().toLowerCase();
+    const filtered = q
+      ? groupFiltered.filter((rf) => {
+          const groupName = rf.groupId ? (groupById.get(rf.groupId)?.name ?? "") : "";
+          return (
+            rf.name.toLowerCase().includes(q) ||
+            rf.path.toLowerCase().includes(q) ||
+            groupName.toLowerCase().includes(q)
+          );
+        })
+      : groupFiltered;
+
+    if (filtered.length === 0) {
+      renderSidebarEmptyState(overviewListEl, ICONS.search, "未找到匹配的文件夹");
+      return;
+    }
+
+    const frag = document.createDocumentFragment();
+    for (const rf of filtered) {
+      frag.appendChild(buildFolderRow(rf, groupById));
+    }
+    overviewListEl.appendChild(frag);
   }
 
   function toggleDir(dirPath: string): void {
@@ -458,30 +756,45 @@ export function createFolderSidebar(opts: FolderSidebarOpts): FolderSidebarHandl
   function renderTree(): void {
     treeEl.innerHTML = "";
     if (!currentListing) {
-      renderEmptyState(ICONS.folderOpen, "未打开文件夹", "打开文件夹…", opts.onOpenFolderDialog);
+      renderSidebarEmptyState(
+        treeEl,
+        ICONS.folderOpen,
+        "未打开文件夹",
+        "打开文件夹…",
+        opts.onOpenFolderDialog
+      );
       return;
     }
     if (currentListing.entries.length === 0) {
-      renderEmptyState(ICONS.folder, "此文件夹中没有支持的文档");
+      renderSidebarEmptyState(treeEl, ICONS.folder, "此文件夹中没有支持的文档");
       return;
     }
 
     const isSearching = query.trim() !== "";
     const filtered = filterFolderTree(currentListing.entries, query);
     if (isSearching && filtered.length === 0) {
-      renderEmptyState(ICONS.search, "未找到匹配的文档");
+      renderSidebarEmptyState(treeEl, ICONS.search, "未找到匹配的文档");
       return;
     }
     renderEntries(filtered, 0, isSearching);
   }
 
   function renderAll(): void {
+    const isOverview = viewMode === "overview";
     renderHeader();
-    renderTree();
+    setSidebarElHidden(overviewListEl, !isOverview);
+    setSidebarElHidden(footEl, !isOverview);
+    setSidebarElHidden(treeEl, isOverview);
+    renderGroupStrip();
+    if (isOverview) {
+      renderOverviewList();
+    } else {
+      renderTree();
+    }
   }
 
   function scrollActiveIntoView(): void {
-    if (!syncState.activePath) return;
+    if (viewMode !== "tree" || !syncState.activePath) return;
     const rows = treeEl.querySelectorAll<HTMLElement>(".fs-file");
     for (const row of rows) {
       if (row.dataset.path === syncState.activePath) {
@@ -524,6 +837,11 @@ export function createFolderSidebar(opts: FolderSidebarOpts): FolderSidebarHandl
       items.push(
         { type: "sep" },
         {
+          label: "返回文件夹列表",
+          icon: ICONS.chevronLeft,
+          onSelect: () => showOverviewInternal(),
+        },
+        {
           label: "关闭文件夹",
           icon: ICONS.close,
           onSelect: () => opts.onCloseFolder(),
@@ -534,17 +852,24 @@ export function createFolderSidebar(opts: FolderSidebarOpts): FolderSidebarHandl
   };
 
   /* ---- Search events ---- */
+  function renderCurrentBody(): void {
+    renderHeader();
+    if (viewMode === "overview") {
+      renderOverviewList();
+    } else {
+      renderTree();
+    }
+  }
+
   searchInput.oninput = () => {
     query = searchInput.value;
-    renderHeader();
-    renderTree();
+    renderCurrentBody();
   };
 
   searchClearBtn.onclick = () => {
     query = "";
     searchInput.value = "";
-    renderHeader();
-    renderTree();
+    renderCurrentBody();
     searchInput.focus();
   };
 
@@ -606,7 +931,8 @@ export function createFolderSidebar(opts: FolderSidebarOpts): FolderSidebarHandl
     e.preventDefault();
     dragPointerId = e.pointerId;
     dragStartX = e.clientX;
-    const rectW = sidebarEl.getBoundingClientRect().width;
+    const measureEl = opts.hostSidebarEl ?? sidebarEl;
+    const rectW = measureEl.getBoundingClientRect().width;
     dragStartWidth = clampSidebarWidth(rectW > 0 ? rectW : currentWidth);
     resizerEl.classList.add("dragging");
     document.body.classList.add("fs-resizing");
@@ -629,45 +955,72 @@ export function createFolderSidebar(opts: FolderSidebarOpts): FolderSidebarHandl
   renderAll();
 
   return {
-    setListing(listing: FolderListing | null, recentFolders: RecentFolder[]): void {
+    setListing(
+      listing: FolderListing | null,
+      recentFolders: RecentFolder[],
+      folderGroups?: RecentFolderGroup[]
+    ): void {
       if (destroyed) return;
       const prevPath = currentListing?.path ?? null;
       const nextPath = listing?.path ?? null;
+      const wasOverview = viewMode === "overview";
       currentListing = listing;
       recentFoldersList = [...recentFolders];
+      if (folderGroups !== undefined) {
+        folderGroupsList = [...folderGroups];
+      }
 
       if (!listing) {
         expandedDirs = new Set();
+        viewMode = "overview";
         query = "";
         searchInput.value = "";
-      } else if (nextPath !== prevPath) {
-        expandedDirs = collectInitialExpandedDirs(listing.entries);
-        query = "";
-        searchInput.value = "";
-        if (syncState.activePath) {
-          for (const dir of findAncestorDirs(listing.entries, syncState.activePath)) {
-            expandedDirs.add(dir);
+      } else {
+        viewMode = "tree";
+        if (nextPath !== prevPath) {
+          expandedDirs = collectInitialExpandedDirs(listing.entries);
+          query = "";
+          searchInput.value = "";
+          if (syncState.activePath) {
+            for (const dir of findAncestorDirs(listing.entries, syncState.activePath)) {
+              expandedDirs.add(dir);
+            }
           }
+        } else if (wasOverview) {
+          query = "";
+          searchInput.value = "";
         }
       }
 
       renderAll();
     },
 
-    setRecentFolders(recentFolders: RecentFolder[]): void {
+    setRecentFolders(
+      recentFolders: RecentFolder[],
+      folderGroups?: RecentFolderGroup[]
+    ): void {
       if (destroyed) return;
       recentFoldersList = [...recentFolders];
+      if (folderGroups !== undefined) {
+        folderGroupsList = [...folderGroups];
+      }
+      if (viewMode === "overview") {
+        renderAll();
+      }
+    },
+
+    showOverview(): void {
+      if (destroyed) return;
+      showOverviewInternal();
     },
 
     setSide(side: SidebarSide): void {
       if (destroyed) return;
       currentSide = side;
       sidebarEl.dataset.side = side;
-      const tip = side === "left" ? "移至右侧" : "移至左侧";
-      toggleSideBtn.innerHTML = side === "left" ? ICONS.sidebarRight : ICONS.sidebarLeft;
-      toggleSideBtn.title = tip;
-      toggleSideBtn.dataset.tip = tip;
-      toggleSideBtn.setAttribute("aria-label", tip);
+      if (opts.hostSidebarEl) {
+        opts.hostSidebarEl.dataset.side = side;
+      }
     },
 
     setWidth(width: number): void {
@@ -678,7 +1031,7 @@ export function createFolderSidebar(opts: FolderSidebarOpts): FolderSidebarHandl
 
     setOpen(open: boolean): void {
       if (destroyed) return;
-      sidebarEl.classList.toggle("hidden", !open);
+      (opts.hostSidebarEl ?? sidebarEl).classList.toggle("hidden", !open);
       resizerEl.classList.toggle("hidden", !open);
     },
 
@@ -699,8 +1052,10 @@ export function createFolderSidebar(opts: FolderSidebarOpts): FolderSidebarHandl
         }
       }
 
-      renderTree();
-      if (newlyActivated) scrollActiveIntoView();
+      if (viewMode === "tree") {
+        renderTree();
+        if (newlyActivated) scrollActiveIntoView();
+      }
     },
 
     focusSearch(): void {
@@ -712,6 +1067,7 @@ export function createFolderSidebar(opts: FolderSidebarOpts): FolderSidebarHandl
     destroy(): void {
       if (destroyed) return;
       destroyed = true;
+      destroyGroupStrip();
       finishResize();
       resizerEl.removeEventListener("pointerdown", onResizerPointerDown);
       sidebarEl.innerHTML = "";

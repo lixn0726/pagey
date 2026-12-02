@@ -80,11 +80,13 @@ type Prefs struct {
 	RecentFolders           []RecentFolder   `json:"recentFolders"`                     // never nil in JSON (use []RecentFolder{})
 	RecentFolderGroups      []RecentDocGroup `json:"recentFolderGroups"`                // never nil in JSON (use []RecentDocGroup{})
 	SidebarSide             string           `json:"sidebarSide,omitempty"`             // "" | "left" | "right"
-	SidebarWidth            int            `json:"sidebarWidth,omitempty"`            // 0 (default 248) or 180..480
-	WebHistoryRetentionDays int            `json:"webHistoryRetentionDays,omitempty"` // 3 or 7, default 7
-	ExcerptBookPath         string         `json:"excerptBookPath,omitempty"`         // custom excerpt target file path
-	DefaultExcerptBookPath  string         `json:"defaultExcerptBookPath,omitempty"`  // computed read-only default path
-	ExcerptPlainText        bool           `json:"excerptPlainText,omitempty"`        // true = plain text excerpt mode
+	SidebarWidth            int              `json:"sidebarWidth,omitempty"`            // 0 (default 248) or 180..480
+	SidebarOpen             bool             `json:"sidebarOpen,omitempty"`             // persisted sidebar open state
+	SidebarMode             string           `json:"sidebarMode,omitempty"`             // "" | "files" | "folders" | "web"
+	WebHistoryRetentionDays int              `json:"webHistoryRetentionDays,omitempty"` // 3 or 7, default 7
+	ExcerptBookPath         string           `json:"excerptBookPath,omitempty"`         // custom excerpt target file path
+	DefaultExcerptBookPath  string           `json:"defaultExcerptBookPath,omitempty"`  // computed read-only default path
+	ExcerptPlainText        bool             `json:"excerptPlainText,omitempty"`        // true = plain text excerpt mode
 }
 
 // PrefsPatch specifies optional fields to update via PrefsStore.UpdatePatch.
@@ -102,6 +104,8 @@ type PrefsPatch struct {
 	BgImageOpacity          *float64
 	SidebarSide             *string
 	SidebarWidth            *int
+	SidebarOpen             *bool
+	SidebarMode             *string
 	WebHistoryRetentionDays *int
 	ExcerptBookPath         *string
 	ExcerptPlainText        *bool
@@ -243,6 +247,18 @@ func normalizeSidebarWidth(w int) int {
 		return maxSidebarWidth
 	}
 	return w
+}
+
+func normalizeSidebarMode(mode string) (string, bool) {
+	norm := strings.ToLower(strings.TrimSpace(mode))
+	switch norm {
+	case "", "files", "folders", "web":
+		return norm, true
+	case "folder":
+		return "folders", true
+	default:
+		return "", false
+	}
 }
 
 func normalizeWebHistoryRetentionDays(days int) int {
@@ -540,6 +556,7 @@ func normalizePrefs(p *Prefs) {
 	}
 	p.SidebarSide, _ = normalizeSidebarSide(p.SidebarSide)
 	p.SidebarWidth = normalizeSidebarWidth(p.SidebarWidth)
+	p.SidebarMode, _ = normalizeSidebarMode(p.SidebarMode)
 	p.WebHistoryRetentionDays = normalizeWebHistoryRetentionDays(p.WebHistoryRetentionDays)
 	p.ExcerptBookPath, _ = normalizeExcerptBookPath(p.ExcerptBookPath)
 	p.DefaultExcerptBookPath = ""
@@ -846,6 +863,14 @@ func (s *PrefsStore) UpdatePatch(patch PrefsPatch) Prefs {
 	}
 	if patch.SidebarWidth != nil {
 		s.data.SidebarWidth = normalizeSidebarWidth(*patch.SidebarWidth)
+	}
+	if patch.SidebarOpen != nil {
+		s.data.SidebarOpen = *patch.SidebarOpen
+	}
+	if patch.SidebarMode != nil {
+		if mode, ok := normalizeSidebarMode(*patch.SidebarMode); ok {
+			s.data.SidebarMode = mode
+		}
 	}
 	if patch.WebHistoryRetentionDays != nil && validWebHistoryRetentionDays(*patch.WebHistoryRetentionDays) {
 		s.data.WebHistoryRetentionDays = *patch.WebHistoryRetentionDays
@@ -1363,6 +1388,8 @@ func (s *PrefsStore) copyLocked() Prefs {
 		RecentFolderGroups:      recentFolderGroups,
 		SidebarSide:             s.data.SidebarSide,
 		SidebarWidth:            s.data.SidebarWidth,
+		SidebarOpen:             s.data.SidebarOpen,
+		SidebarMode:             s.data.SidebarMode,
 		WebHistoryRetentionDays: s.data.WebHistoryRetentionDays,
 		ExcerptBookPath:         s.data.ExcerptBookPath,
 		DefaultExcerptBookPath:  s.defaultExcerptBookPathLocked(),

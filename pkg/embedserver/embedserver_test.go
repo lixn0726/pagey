@@ -78,6 +78,10 @@ func TestEmbedServerHandlerAndGuards(t *testing.T) {
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("open disallowed status=%d, want 403: %s", rec.Code, rec.Body.String())
 	}
+	rec = doJSON(t, h, http.MethodPost, "/api/open", map[string]string{"path": "~/foo.md"})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("open ~/foo.md in embed mode status=%d, want 400: %s", rec.Code, rec.Body.String())
+	}
 
 	// /api/save disallowed (403)
 	rec = doJSON(t, h, http.MethodPost, "/api/save", map[string]any{

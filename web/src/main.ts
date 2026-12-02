@@ -13,6 +13,7 @@ import type {
   RecentFolderGroup,
   RecentItem,
   Sheet,
+  SidebarMode,
   SidebarSide,
   TextLang,
   ThemeMode,
@@ -88,6 +89,11 @@ import {
   type MdViewMode,
 } from "./markdown";
 import {
+  findHeadingBlockByAnchor,
+  resolveMdLinkTarget,
+  type MdOpenLinkOptions,
+} from "./mdLinks";
+import {
   mountTextEditor,
   type TextHandle,
   type TextStats,
@@ -128,6 +134,7 @@ import {
   type MenuItem,
 } from "./ui";
 import { badgeKind, openRecentPopover } from "./recent";
+import { createFilesSidebar } from "./filesSidebar";
 import {
   clampSidebarWidth,
   createFolderSidebar,
@@ -229,6 +236,7 @@ const btnToolbarSvg = $("btn-toolbar-svg");
 const docTabsEl = $("doc-tabs");
 const btnTabAdd = $<HTMLButtonElement>("doc-tab-add");
 const btnFolderSidebar = $<HTMLButtonElement>("btn-folder-sidebar");
+const welcomeSidebar = $<HTMLButtonElement>("welcome-sidebar");
 const docBadge = $("doc-badge");
 const docMeta = $("doc-meta");
 const nameText = $("name-text");
@@ -711,6 +719,8 @@ async function flushWebTabMetaSync(tabId: string): Promise<void> {
     titleSyncInFlight.delete(tabId);
   }
 }
+
+let webTabsSupported = false;
 
 const webTabMgr = createWebTabManager({
   getTabById: (tabId) => findTabById(tabId),
@@ -2577,55 +2587,70 @@ function setOutlineOpen(open: boolean): void {
   syncToolbarClampLayout();
 }
 
-/* ---- folder & online docs sidebar ---- */
+/* ---- unified workspace sidebar (files, folders, web) ---- */
 
 folderSidebarEl.innerHTML = "";
+const sbTopbarEl = document.createElement("div");
+sbTopbarEl.className = "sb-topbar";
+
 const sbModeSwitchEl = document.createElement("div");
 sbModeSwitchEl.className = "sb-mode-switch";
 
-const sbModeFolderBtn = document.createElement("button");
-sbModeFolderBtn.type = "button";
-sbModeFolderBtn.className = "sb-mode-btn is-active";
-sbModeFolderBtn.textContent = "本地目录";
+const sbModeFilesBtn = document.createElement("button");
+sbModeFilesBtn.type = "button";
+sbModeFilesBtn.className = "sb-mode-btn is-active";
+sbModeFilesBtn.textContent = "文件";
+
+const sbModeFoldersBtn = document.createElement("button");
+sbModeFoldersBtn.type = "button";
+sbModeFoldersBtn.className = "sb-mode-btn";
+sbModeFoldersBtn.textContent = "文件夹";
 
 const sbModeWebBtn = document.createElement("button");
 sbModeWebBtn.type = "button";
 sbModeWebBtn.className = "sb-mode-btn";
 sbModeWebBtn.textContent = "网页";
 
-const sbModeActionsEl = document.createElement("div");
-sbModeActionsEl.className = "sb-mode-actions";
+sbModeSwitchEl.append(sbModeFilesBtn, sbModeFoldersBtn, sbModeWebBtn);
 
-const sbWebSideBtn = document.createElement("button");
-sbWebSideBtn.type = "button";
-sbWebSideBtn.className = "fs-icon-btn";
-sbWebSideBtn.innerHTML = ICONS.sidebarRight;
-sbWebSideBtn.title = "移至右侧";
-sbWebSideBtn.dataset.tip = "移至右侧";
-sbWebSideBtn.onclick = () => toggleFolderSidebarSide();
+const sbTopbarActionsEl = document.createElement("div");
+sbTopbarActionsEl.className = "sb-topbar-actions";
 
-const sbWebCloseBtn = document.createElement("button");
-sbWebCloseBtn.type = "button";
-sbWebCloseBtn.className = "fs-icon-btn";
-sbWebCloseBtn.innerHTML = ICONS.close;
-sbWebCloseBtn.title = "收起侧边栏 (⌘\\)";
-sbWebCloseBtn.dataset.tip = "收起侧边栏 (⌘\\)";
-sbWebCloseBtn.onclick = () => {
-  store.folderSidebarOpen = false;
-  applySidebarLayout();
-};
-sbModeActionsEl.append(sbWebSideBtn, sbWebCloseBtn);
+const sbSideBtn = document.createElement("button");
+sbSideBtn.type = "button";
+sbSideBtn.className = "fs-icon-btn";
+sbSideBtn.innerHTML = ICONS.sidebarRight;
+sbSideBtn.title = "移至右侧";
+sbSideBtn.dataset.tip = "移至右侧";
+sbSideBtn.onclick = () => toggleFolderSidebarSide();
 
-sbModeSwitchEl.append(sbModeFolderBtn, sbModeWebBtn, sbModeActionsEl);
+const sbCloseBtn = document.createElement("button");
+sbCloseBtn.type = "button";
+sbCloseBtn.className = "fs-icon-btn";
+sbCloseBtn.innerHTML = ICONS.close;
+sbCloseBtn.title = "收起侧边栏 (⌘\\)";
+sbCloseBtn.dataset.tip = "收起侧边栏 (⌘\\)";
+sbCloseBtn.onclick = () => setSidebarOpen(false);
+sbTopbarActionsEl.append(sbSideBtn, sbCloseBtn);
 
+sbTopbarEl.append(sbModeSwitchEl, sbTopbarActionsEl);
+
+const sbFilesPaneEl = document.createElement("div");
+sbFilesPaneEl.className = "sb-pane";
 const sbFolderPaneEl = document.createElement("div");
-sbFolderPaneEl.className = "sb-pane";
+sbFolderPaneEl.className = "sb-pane hidden";
 const sbWebPaneEl = document.createElement("div");
 sbWebPaneEl.className = "sb-pane hidden";
 
-folderSidebarEl.append(sbModeSwitchEl, sbFolderPaneEl, sbWebPaneEl);
+folderSidebarEl.append(
+  sbTopbarEl,
+  sbFilesPaneEl,
+  sbFolderPaneEl,
+  sbWebPaneEl
+);
 
-sbModeFolderBtn.onclick = () => setSidebarMode("folder");
+sbModeFilesBtn.onclick = () => setSidebarMode("files");
+sbModeFoldersBtn.onclick = () => setSidebarMode("folders");
 sbModeWebBtn.onclick = () => setSidebarMode("web");
 
 let sidebarLayoutRaf = 0;
@@ -2649,12 +2674,47 @@ function getSidebarWidth(): number {
   return clampSidebarWidth(store.prefs.sidebarWidth ?? DEFAULT_SIDEBAR_WIDTH);
 }
 
-function setSidebarMode(mode: "folder" | "web"): void {
+function normalizeClientSidebarMode(mode: string | undefined): SidebarMode {
+  if (mode === "web") return "web";
+  if (mode === "folders" || (mode as string) === "folder") return "folders";
+  return "files";
+}
+
+function persistSidebarPrefs(patch: {
+  sidebarOpen?: boolean;
+  sidebarMode?: SidebarMode;
+}): void {
+  if (EMBED_MODE) return;
+  api
+    .setPrefs(patch)
+    .then((p) => {
+      store.prefs = p;
+    })
+    .catch(() => {
+      /* ignore */
+    });
+}
+
+function setSidebarMode(mode: SidebarMode, persist = true): void {
   store.sidebarMode = mode;
   if (mode === "web") {
     void refreshWebDocs();
   }
   applySidebarLayout();
+  if (persist) {
+    persistSidebarPrefs({ sidebarMode: mode });
+  }
+}
+
+function setSidebarOpen(open: boolean, persist = true): void {
+  store.folderSidebarOpen = open;
+  if (open && store.sidebarMode === "web") {
+    void refreshWebDocs();
+  }
+  applySidebarLayout();
+  if (persist) {
+    persistSidebarPrefs({ sidebarOpen: open });
+  }
 }
 
 function applySidebarLayout(): void {
@@ -2668,20 +2728,23 @@ function applySidebarLayout(): void {
   folderSidebarEl.dataset.side = side;
   folderSidebarEl.classList.toggle("hidden", !open);
   folderResizerEl.classList.toggle("hidden", !open);
-  sbFolderPaneEl.classList.toggle("hidden", !open || mode !== "folder");
+  sbFilesPaneEl.classList.toggle("hidden", !open || mode !== "files");
+  sbFolderPaneEl.classList.toggle("hidden", !open || mode !== "folders");
   sbWebPaneEl.classList.toggle("hidden", !open || mode !== "web");
-  sbModeFolderBtn.classList.toggle("is-active", mode === "folder");
+  sbModeFilesBtn.classList.toggle("is-active", mode === "files");
+  sbModeFoldersBtn.classList.toggle("is-active", mode === "folders");
   sbModeWebBtn.classList.toggle("is-active", mode === "web");
-  sbModeActionsEl.classList.toggle("hidden", mode !== "web");
   const sideTip = side === "left" ? "移至右侧" : "移至左侧";
-  sbWebSideBtn.innerHTML = side === "left" ? ICONS.sidebarRight : ICONS.sidebarLeft;
-  sbWebSideBtn.title = sideTip;
-  sbWebSideBtn.dataset.tip = sideTip;
+  sbSideBtn.innerHTML = side === "left" ? ICONS.sidebarRight : ICONS.sidebarLeft;
+  sbSideBtn.title = sideTip;
+  sbSideBtn.dataset.tip = sideTip;
   document.body.dataset.folderSidebar = open ? "1" : "0";
   document.body.dataset.sidebarSide = side;
   document.body.dataset.sidebarMode = mode;
-  btnFolderSidebar.classList.toggle("active", open);
-  btnFolderSidebar.setAttribute("aria-expanded", String(open));
+  for (const btn of [btnFolderSidebar, welcomeSidebar]) {
+    btn.classList.toggle("active", open);
+    btn.setAttribute("aria-expanded", String(open));
+  }
   syncToolbarClampLayout();
   scheduleSidebarLayoutRefresh();
 }
@@ -2696,16 +2759,26 @@ function syncFolderSidebarTabs(): void {
     openPaths.add(p);
     if (t.dirty) dirtyPaths.add(p);
   }
-  folderSidebar.syncTabs({
+  const tabState = {
     activePath: store.doc?.kind === "web" ? null : store.doc?.path || null,
     openPaths,
     dirtyPaths,
-  });
+  };
+  folderSidebar.syncTabs(tabState);
+  filesSidebar.syncTabs(tabState);
   const activeTab = getActiveTab();
   webDocsSidebar.setActiveUrl(
     activeTab?.doc?.kind === "web"
       ? (activeTab.web?.canonicalUrl ?? activeTab.doc.path)
       : null
+  );
+}
+
+function syncSidebarLists(): void {
+  filesSidebar.render(store.prefs.recent, store.prefs.recentGroups ?? []);
+  folderSidebar.setRecentFolders(
+    store.prefs.recentFolders,
+    store.prefs.recentFolderGroups ?? []
   );
 }
 
@@ -2726,10 +2799,15 @@ async function openFolderDialog(): Promise<void> {
     const r = await api.dialogOpenFolder();
     if ("cancelled" in r) return;
     store.folder = r;
-    store.sidebarMode = "folder";
+    store.sidebarMode = "folders";
     store.folderSidebarOpen = true;
+    persistSidebarPrefs({ sidebarOpen: true, sidebarMode: "folders" });
     await refreshPrefs();
-    folderSidebar.setListing(r, store.prefs.recentFolders);
+    folderSidebar.setListing(
+      r,
+      store.prefs.recentFolders,
+      store.prefs.recentFolderGroups ?? []
+    );
     syncFolderSidebarTabs();
     applySidebarLayout();
   } catch (e) {
@@ -2741,10 +2819,15 @@ async function openFolderPath(path: string): Promise<void> {
   try {
     const listing = await api.listFolder(path, true);
     store.folder = listing;
-    store.sidebarMode = "folder";
+    store.sidebarMode = "folders";
     store.folderSidebarOpen = true;
+    persistSidebarPrefs({ sidebarOpen: true, sidebarMode: "folders" });
     await refreshPrefs();
-    folderSidebar.setListing(listing, store.prefs.recentFolders);
+    folderSidebar.setListing(
+      listing,
+      store.prefs.recentFolders,
+      store.prefs.recentFolderGroups ?? []
+    );
     syncFolderSidebarTabs();
     applySidebarLayout();
   } catch (e) {
@@ -2758,7 +2841,11 @@ async function refreshCurrentFolder(silent = false): Promise<void> {
   try {
     const listing = await api.listFolder(store.folder.path, false);
     store.folder = listing;
-    folderSidebar.setListing(listing, store.prefs.recentFolders);
+    folderSidebar.setListing(
+      listing,
+      store.prefs.recentFolders,
+      store.prefs.recentFolderGroups ?? []
+    );
     syncFolderSidebarTabs();
   } catch (e) {
     if (!silent) toast(errMsg(e), "error");
@@ -2767,29 +2854,28 @@ async function refreshCurrentFolder(silent = false): Promise<void> {
 
 function closeCurrentFolder(): void {
   store.folder = null;
-  store.folderSidebarOpen = false;
-  folderSidebar.setListing(null, store.prefs.recentFolders);
+  folderSidebar.setListing(
+    null,
+    store.prefs.recentFolders,
+    store.prefs.recentFolderGroups ?? []
+  );
   applySidebarLayout();
 }
 
 function toggleFolderSidebar(): void {
-  store.folderSidebarOpen = !store.folderSidebarOpen;
-  if (store.folderSidebarOpen && store.sidebarMode === "web") {
-    void refreshWebDocs();
-  }
-  applySidebarLayout();
+  setSidebarOpen(!store.folderSidebarOpen);
 }
 
 function toggleWebSidebar(): void {
   if (store.folderSidebarOpen && store.sidebarMode === "web") {
-    store.folderSidebarOpen = false;
-    applySidebarLayout();
+    setSidebarOpen(false);
     return;
   }
   store.sidebarMode = "web";
   store.folderSidebarOpen = true;
   void refreshWebDocs();
   applySidebarLayout();
+  persistSidebarPrefs({ sidebarOpen: true, sidebarMode: "web" });
   requestAnimationFrame(() => webDocsSidebar.focusSearch());
 }
 
@@ -2832,7 +2918,195 @@ async function openFileFromSidebar(path: string, inSplit = false): Promise<void>
   }
 }
 
+function applyLocalLinkAnchor(
+  targetTab: DocTab,
+  line?: number,
+  fragment?: string
+): void {
+  if (!line && !fragment) return;
+  requestAnimationFrame(() => {
+    const targetRt = findPaneRtByTabId(targetTab.id);
+    if (!targetRt) return;
+    if (line && targetTab.doc?.kind === "text") {
+      targetRt.text?.scrollToLine(line);
+      return;
+    }
+    if (fragment && targetTab.doc?.kind === "md") {
+      const blk = findHeadingBlockByAnchor(targetRt.mdOutline ?? [], fragment);
+      if (blk !== null) {
+        targetRt.md?.scrollToBlock(blk);
+      }
+    }
+  });
+}
+
+async function openMarkdownLink(
+  sourceRt: PaneRuntime,
+  sourceTab: DocTab,
+  rawHref: string,
+  opts?: MdOpenLinkOptions
+): Promise<void> {
+  const target = resolveMdLinkTarget(rawHref, sourceTab.doc?.path ?? "");
+  switch (target.kind) {
+    case "invalid":
+      toast("无效的链接地址", "error");
+      return;
+    case "unresolved-relative":
+      toast("当前文档尚未保存，无法解析相对路径链接", "info");
+      return;
+    case "hash": {
+      const blk = findHeadingBlockByAnchor(sourceRt.mdOutline ?? [], target.fragment);
+      if (blk !== null) {
+        sourceRt.md?.scrollToBlock(blk);
+      } else {
+        toast(`未找到标题: #${target.fragment}`, "info");
+      }
+      return;
+    }
+    case "mailto":
+      window.open(target.url, "_blank", "noopener,noreferrer");
+      return;
+    case "web":
+      if (!EMBED_MODE && webTabsSupported) {
+        await openWebUrl(target.url, {
+          inSplit: opts?.inSplit,
+          recordToLibrary: false,
+        });
+      } else {
+        await openExternalUrl(target.url);
+      }
+      return;
+    case "local": {
+      const inSplit = Boolean(opts?.inSplit) && !EMBED_MODE;
+      let targetTab = target.path.startsWith("/")
+        ? findTabByPath(target.path)
+        : undefined;
+      if (targetTab) {
+        if (inSplit && store.tabs.length >= 2 && targetTab.id !== sourceTab.id) {
+          splitIntoPane(targetTab.id, "right");
+        } else if (targetTab.id !== store.activeTabId) {
+          const cur = getActiveTab();
+          switchDocTab(targetTab.id);
+          if (cur && cur.doc === null && cur.id !== targetTab.id) {
+            removeTab(cur.id);
+            reconcilePanes();
+          }
+        } else if (!target.line && !target.fragment) {
+          toast("当前标签页已打开该文件", "info");
+        }
+        applyLocalLinkAnchor(targetTab, target.line, target.fragment);
+        return;
+      }
+
+      try {
+        const doc = await api.open(target.path);
+        const existing = doc.path ? findTabByPath(doc.path) : undefined;
+        if (inSplit && store.tabs.some((t) => t.doc !== null)) {
+          if (existing) {
+            targetTab = existing;
+          } else {
+            if (tabsCollapsed) setTabsCollapsed(false, true);
+            if (fxDirty) commitFx();
+            resetFxEditState();
+            cancelPainters();
+            closePopovers();
+            findBar.close();
+            snapshotPane(activePaneRt());
+            targetTab = createTab(doc);
+            document.body.dataset.hasTabs = "1";
+          }
+          if (store.tabs.length >= 2 && targetTab.id !== sourceTab.id) {
+            splitIntoPane(targetTab.id, "right");
+          } else {
+            switchDocTab(targetTab.id);
+          }
+        } else {
+          openDocInTab(doc);
+          if (EMBED_MODE && embedReadOnly && doc.kind === "text") {
+            activeText()?.setReadOnly(true);
+          }
+          targetTab =
+            (doc.path ? findTabByPath(doc.path) : undefined) ??
+            getActiveTab() ??
+            undefined;
+        }
+        if (!EMBED_MODE) void refreshPrefs();
+        if (targetTab) {
+          applyLocalLinkAnchor(targetTab, target.line, target.fragment);
+        }
+      } catch (e) {
+        const msg = errMsg(e);
+        const canReveal = !EMBED_MODE && target.path.startsWith("/");
+        if (msg === "path is a directory") {
+          toast(
+            "链接指向文件夹，无法作为文档打开",
+            "info",
+            5200,
+            canReveal
+              ? [
+                  {
+                    label: "打开文件夹",
+                    onClick: () => void openFolderPath(target.path),
+                  },
+                  {
+                    label: "在访达中显示",
+                    onClick: () => void revealFile(target.path, true),
+                  },
+                ]
+              : undefined
+          );
+          return;
+        }
+        if (/no such file or directory|cannot find the file|ENOENT/i.test(msg)) {
+          toast(`未找到链接文档: ${target.rawTarget}`, "error");
+          return;
+        }
+        if (msg.includes("不支持的文件格式") || msg.includes("格式不支持")) {
+          toast(
+            msg,
+            "error",
+            5200,
+            canReveal
+              ? [
+                  {
+                    label: "在访达中显示",
+                    onClick: () => void revealFile(target.path, true),
+                  },
+                ]
+              : undefined
+          );
+          return;
+        }
+        toast(msg, "error");
+      }
+      return;
+    }
+  }
+}
+
+const filesSidebar = createFilesSidebar({
+  containerEl: sbFilesPaneEl,
+  onOpenFile: (path, inSplit) => void openFileFromSidebar(path, inSplit),
+  onOpenFileDialog: () => void openDialog(),
+  onNewFile: () => openNewDocPicker(),
+  onReveal: (path) => void revealFile(path, false),
+  onCopyPath: (path) => {
+    api
+      .setClipboard(path)
+      .then(() => toast("已复制文件路径", "success"))
+      .catch((err) => toast(errMsg(err), "error"));
+  },
+  onRemove: (path) => void removeRecentItem(path),
+  onClearRecent: () => void clearAllRecent(),
+  onSetGroup: (path, groupId) => void setDocGroup(path, groupId),
+  onCreateGroup: () => void promptCreateScopedGroup("files"),
+  onRenameGroup: (group) => void promptRenameScopedGroup("files", group),
+  onRecolorGroup: (group, color) => void recolorScopedGroup("files", group, color),
+  onDeleteGroup: (group) => void confirmDeleteScopedGroup("files", group),
+});
+
 const folderSidebar = createFolderSidebar({
+  hostSidebarEl: folderSidebarEl,
   sidebarEl: sbFolderPaneEl,
   resizerEl: folderResizerEl,
   workspaceEl,
@@ -2841,11 +3115,6 @@ const folderSidebar = createFolderSidebar({
   onSelectRecentFolder: (path) => void openFolderPath(path),
   onRefresh: () => void refreshCurrentFolder(),
   onCloseFolder: () => closeCurrentFolder(),
-  onCloseSidebar: () => {
-    store.folderSidebarOpen = false;
-    applySidebarLayout();
-  },
-  onToggleSide: () => toggleFolderSidebarSide(),
   onReveal: (path, isDir) => void revealFile(path, isDir),
   onCopyPath: (path, isDir) => {
     api
@@ -2853,6 +3122,13 @@ const folderSidebar = createFolderSidebar({
       .then(() => toast(isDir ? "已复制文件夹路径" : "已复制文件路径", "success"))
       .catch((err) => toast(errMsg(err), "error"));
   },
+  onSetFolderGroup: (path, groupId) => void setFolderGroup(path, groupId),
+  onRemoveRecentFolder: (path) => void removeRecentFolderItem(path),
+  onClearRecentFolders: () => void clearAllRecentFolders(),
+  onCreateGroup: () => void promptCreateScopedGroup("folders"),
+  onRenameGroup: (group) => void promptRenameScopedGroup("folders", group),
+  onRecolorGroup: (group, color) => void recolorScopedGroup("folders", group, color),
+  onDeleteGroup: (group) => void confirmDeleteScopedGroup("folders", group),
   onResizeEnd: (width) => {
     webTabMgr.setSuspendedReason("resizer", false);
     const clamped = clampSidebarWidth(width);
@@ -3106,6 +3382,7 @@ async function setDocGroup(
       name: meta?.name,
       kind: meta?.kind,
     });
+    syncSidebarLists();
     refreshOpenWelcomes();
     scheduleSyncNativeExcerptMenu();
     toast(groupId ? "已归入分组" : "已移出分组", "success", 1800);
@@ -3121,7 +3398,7 @@ async function setFolderGroup(
 ): Promise<RecentFolder[]> {
   try {
     store.prefs = await api.setRecentFolderGroup({ path, groupId });
-    folderSidebar.setRecentFolders(store.prefs.recentFolders);
+    syncSidebarLists();
     refreshOpenWelcomes();
     toast(groupId ? "已归入分组" : "已移出分组", "success", 1800);
   } catch (e) {
@@ -3174,6 +3451,7 @@ async function createDocGroupAndRefresh(
 ): Promise<{ group: RecentDocGroup; prefs: Prefs }> {
   const res = await api.createRecentGroup({ name, color });
   store.prefs = res.prefs;
+  syncSidebarLists();
   refreshOpenWelcomes();
   scheduleSyncNativeExcerptMenu();
   return res;
@@ -3185,6 +3463,7 @@ async function renameDocGroupAndRefresh(
 ): Promise<RecentDocGroup[]> {
   const res = await api.updateRecentGroup({ id, name });
   store.prefs = res.prefs;
+  syncSidebarLists();
   refreshOpenWelcomes();
   scheduleSyncNativeExcerptMenu();
   return store.prefs.recentGroups ?? [];
@@ -3196,6 +3475,7 @@ async function recolorDocGroupAndRefresh(
 ): Promise<RecentDocGroup[]> {
   const res = await api.updateRecentGroup({ id, color });
   store.prefs = res.prefs;
+  syncSidebarLists();
   refreshOpenWelcomes();
   return store.prefs.recentGroups ?? [];
 }
@@ -3204,6 +3484,7 @@ async function deleteDocGroupAndRefresh(
   id: string
 ): Promise<{ groups: RecentDocGroup[]; items: RecentItem[] }> {
   store.prefs = await api.deleteRecentGroup(id);
+  syncSidebarLists();
   refreshOpenWelcomes();
   scheduleSyncNativeExcerptMenu();
   return {
@@ -3218,6 +3499,7 @@ async function createFolderGroupAndRefresh(
 ): Promise<{ group: RecentFolderGroup; prefs: Prefs }> {
   const res = await api.createRecentFolderGroup({ name, color });
   store.prefs = res.prefs;
+  syncSidebarLists();
   refreshOpenWelcomes();
   return res;
 }
@@ -3228,6 +3510,7 @@ async function renameFolderGroupAndRefresh(
 ): Promise<RecentFolderGroup[]> {
   const res = await api.updateRecentFolderGroup({ id, name });
   store.prefs = res.prefs;
+  syncSidebarLists();
   refreshOpenWelcomes();
   return store.prefs.recentFolderGroups ?? [];
 }
@@ -3238,6 +3521,7 @@ async function recolorFolderGroupAndRefresh(
 ): Promise<RecentFolderGroup[]> {
   const res = await api.updateRecentFolderGroup({ id, color });
   store.prefs = res.prefs;
+  syncSidebarLists();
   refreshOpenWelcomes();
   return store.prefs.recentFolderGroups ?? [];
 }
@@ -3246,7 +3530,7 @@ async function deleteFolderGroupAndRefresh(
   id: string
 ): Promise<{ groups: RecentFolderGroup[]; folders: RecentFolder[] }> {
   store.prefs = await api.deleteRecentFolderGroup(id);
-  folderSidebar.setRecentFolders(store.prefs.recentFolders);
+  syncSidebarLists();
   refreshOpenWelcomes();
   return {
     groups: store.prefs.recentFolderGroups ?? [],
@@ -4804,6 +5088,7 @@ function renderWelcomeInto(container: HTMLElement, paneIdx: 0 | 1): void {
       store.folderSidebarOpen = true;
       void refreshWebDocs();
       applySidebarLayout();
+      persistSidebarPrefs({ sidebarOpen: true, sidebarMode: "web" });
       requestAnimationFrame(() => webDocsSidebar.focusSearch());
     },
     onNew: () => openNewDocPicker(paneIdx),
@@ -5258,7 +5543,54 @@ function openMdContextMenu(
         )
       : (document.getSelection()?.toString() ?? "");
 
-  const items: MenuItem[] = [
+  const items: MenuItem[] = [];
+  if (ctx.linkHref) {
+    const linkHref = ctx.linkHref;
+    const resolvedLink = resolveMdLinkTarget(linkHref, tab.doc?.path ?? "");
+    if (resolvedLink.kind !== "invalid") {
+      items.push({
+        label: resolvedLink.kind === "hash" ? "跳转到标题" : "在新标签页打开链接",
+        shortcut: "⌘点击",
+        icon: ICONS.link,
+        onSelect: () => void openMarkdownLink(rt, tab, linkHref),
+      });
+      if (resolvedLink.kind === "local" && !EMBED_MODE) {
+        items.push({
+          label: "在右侧分屏打开",
+          shortcut: "⌥⌘点击",
+          onSelect: () => void openMarkdownLink(rt, tab, linkHref, { inSplit: true }),
+        });
+      }
+      if (resolvedLink.kind === "web" && !EMBED_MODE && webTabsSupported) {
+        items.push({
+          label: "在默认浏览器中打开",
+          onSelect: () => void openExternalUrl(resolvedLink.url),
+        });
+      }
+      if (
+        resolvedLink.kind === "local" &&
+        resolvedLink.path.startsWith("/") &&
+        !EMBED_MODE
+      ) {
+        items.push({
+          label: "在访达中显示",
+          onSelect: () => void revealFile(resolvedLink.path, true),
+        });
+      }
+      items.push({
+        label: "复制链接地址",
+        icon: ICONS.copy,
+        onSelect: () => {
+          api
+            .setClipboard(linkHref)
+            .then(() => toast("已复制链接地址", "success"))
+            .catch((err) => toast(errMsg(err), "error"));
+        },
+      });
+      items.push({ type: "sep" });
+    }
+  }
+  items.push(
     {
       label: "剪切",
       shortcut: "⌘X",
@@ -5377,8 +5709,8 @@ function openMdContextMenu(
       label: "插入表格",
       icon: ICONS.sheet,
       onSelect: () => rt.md?.insertTable(3, 3),
-    },
-  ];
+    }
+  );
   if (ctx.inTask) {
     items.push(
       { type: "sep" },
@@ -5736,6 +6068,9 @@ function mountPane(rt: PaneRuntime, tab: DocTab | null): void {
           .setClipboard(code)
           .then(() => toast("已复制代码", "success"))
           .catch((err) => toast(errMsg(err), "error"));
+      },
+      onOpenLink: (href, opts) => {
+        void openMarkdownLink(rt, tab, href, opts);
       },
       onRequestLink: (init) => promptLinkDialog(init),
       onPasteImageFiles: (files) => {
@@ -7185,7 +7520,7 @@ async function refreshPrefs(): Promise<void> {
     });
     store.prefs = await api.getPrefs();
     applyAppearance(store.prefs);
-    folderSidebar.setRecentFolders(store.prefs.recentFolders);
+    syncSidebarLists();
     scheduleSyncNativeExcerptMenu();
     const next = JSON.stringify({
       recent: store.prefs.recent,
@@ -7218,7 +7553,7 @@ async function toggleRecentPopover(fromKeyboard = false): Promise<void> {
       api.getWebDocs().catch(() => null),
     ]);
     store.prefs = prefsRes;
-    folderSidebar.setRecentFolders(store.prefs.recentFolders);
+    syncSidebarLists();
     if (webDocsRes) {
       store.webDocs = webDocsRes;
       renderWebDocsSidebar();
@@ -7282,6 +7617,7 @@ async function toggleRecentPopover(fromKeyboard = false): Promise<void> {
     onRemove: async (path) => {
       try {
         store.prefs = await api.removeRecent({ path });
+        syncSidebarLists();
       } catch (e) {
         toast(errMsg(e), "error");
       }
@@ -7290,7 +7626,7 @@ async function toggleRecentPopover(fromKeyboard = false): Promise<void> {
     onRemoveFolder: async (path) => {
       try {
         store.prefs = await api.removeRecentFolder({ path });
-        folderSidebar.setRecentFolders(store.prefs.recentFolders);
+        syncSidebarLists();
       } catch (e) {
         toast(errMsg(e), "error");
       }
@@ -7308,6 +7644,7 @@ async function toggleRecentPopover(fromKeyboard = false): Promise<void> {
     onClear: async () => {
       try {
         store.prefs = await api.removeRecent({ all: true });
+        syncSidebarLists();
         toast("已清空历史打开文件", "info");
       } catch (e) {
         toast(errMsg(e), "error");
@@ -7317,7 +7654,7 @@ async function toggleRecentPopover(fromKeyboard = false): Promise<void> {
     onClearFolders: async () => {
       try {
         store.prefs = await api.removeRecentFolder({ all: true });
-        folderSidebar.setRecentFolders(store.prefs.recentFolders);
+        syncSidebarLists();
         toast("已清空历史文件夹", "info");
       } catch (e) {
         toast(errMsg(e), "error");
@@ -7379,6 +7716,7 @@ async function openRecentFile(path: string): Promise<void> {
 async function removeRecentItem(path: string): Promise<void> {
   try {
     store.prefs = await api.removeRecent({ path });
+    syncSidebarLists();
     refreshOpenWelcomes();
   } catch (e) {
     toast(errMsg(e), "error");
@@ -7388,6 +7726,7 @@ async function removeRecentItem(path: string): Promise<void> {
 async function clearAllRecent(): Promise<void> {
   try {
     store.prefs = await api.removeRecent({ all: true });
+    syncSidebarLists();
     refreshOpenWelcomes();
   } catch (e) {
     toast(errMsg(e), "error");
@@ -7397,7 +7736,7 @@ async function clearAllRecent(): Promise<void> {
 async function removeRecentFolderItem(path: string): Promise<void> {
   try {
     store.prefs = await api.removeRecentFolder({ path });
-    folderSidebar.setRecentFolders(store.prefs.recentFolders);
+    syncSidebarLists();
     refreshOpenWelcomes();
   } catch (e) {
     toast(errMsg(e), "error");
@@ -7407,7 +7746,7 @@ async function removeRecentFolderItem(path: string): Promise<void> {
 async function clearAllRecentFolders(): Promise<void> {
   try {
     store.prefs = await api.removeRecentFolder({ all: true });
-    folderSidebar.setRecentFolders(store.prefs.recentFolders);
+    syncSidebarLists();
     refreshOpenWelcomes();
   } catch (e) {
     toast(errMsg(e), "error");
@@ -8263,6 +8602,7 @@ nameText.oncontextmenu = (e) => {
 };
 btnReveal.onclick = () => void revealFile(store.doc?.path);
 btnFolderSidebar.onclick = () => toggleFolderSidebar();
+welcomeSidebar.onclick = () => toggleFolderSidebar();
 $("btn-open").onclick = () => void openDialog();
 $("btn-open-web").onclick = () => void openWebUrlDialog();
 btnRecent.onclick = () => void toggleRecentPopover(false);
@@ -9713,8 +10053,9 @@ if (EMBED_MODE) {
           try {
             const listing = await api.listFolder(path, false);
             store.folder = listing;
+            store.sidebarMode = "folders";
             store.folderSidebarOpen = true;
-            folderSidebar.setListing(listing, []);
+            folderSidebar.setListing(listing, [], []);
             syncFolderSidebarTabs();
             applySidebarLayout();
             if (openFirstDoc) {
@@ -9801,8 +10142,16 @@ Promise.all([
   .then(async ([prefs, doc, pending, webDocs, webCaps]) => {
     store.prefs = prefs;
     store.webDocs = webDocs;
+    store.sidebarMode = normalizeClientSidebarMode(prefs.sidebarMode);
+    store.folderSidebarOpen = !EMBED_MODE && Boolean(prefs.sidebarOpen);
+    webTabsSupported = Boolean(webCaps.supported);
     webTabMgr.setSupported(webCaps.supported);
-    folderSidebar.setListing(store.folder, prefs.recentFolders);
+    folderSidebar.setListing(
+      store.folder,
+      prefs.recentFolders,
+      prefs.recentFolderGroups ?? []
+    );
+    syncSidebarLists();
     renderWebDocsSidebar();
     applySidebarLayout();
     applyTheme(prefs.theme, false);

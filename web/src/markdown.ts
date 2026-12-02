@@ -47,6 +47,7 @@ import {
   syncCodeTrailingSentinel,
 } from "./mdDomRenderer";
 import { MdHistory, type MdCaretState, type SavedEndpoint } from "./mdHistory";
+import type { MdOpenLinkOptions } from "./mdLinks";
 import {
   registerMermaidRoot,
   relayoutMermaidDiagrams,
@@ -85,6 +86,7 @@ export interface MdContextInfo {
   inCodeBlock: boolean;
   inTask: boolean;
   sourceMode: boolean;
+  linkHref?: string;
 }
 
 export interface MdHooks {
@@ -96,6 +98,7 @@ export interface MdHooks {
   onNotify?(msg: string, kind?: "info" | "error" | "success"): void;
   onContextMenu?(e: MouseEvent, ctx: MdContextInfo): void;
   onCopyCode?(code: string): void;
+  onOpenLink?(href: string, opts?: MdOpenLinkOptions): void;
   onRequestLink?(initial: { text: string; url: string }): Promise<{ text: string; url: string } | null>;
   onPasteImageFiles?(files: File[]): void;
 }
@@ -1266,6 +1269,7 @@ export function mountMarkdown(
       onScroll: onSourcePaneScroll,
       onPasteImageFiles: (files) => hooks.onPasteImageFiles?.(files),
       onKeyDown: onSourceEditorKeyDown,
+      onOpenLink: (href, opts) => hooks.onOpenLink?.(href, opts),
     });
     if (largeMode) {
       largeSourceText = "";
@@ -1307,6 +1311,7 @@ export function mountMarkdown(
       resolveImg: resolveImgSrc,
       onCopyCode: (code) => hooks.onCopyCode?.(code),
       onFlash: triggerFlash,
+      onOpenLink: (href, opts) => hooks.onOpenLink?.(href, opts),
     });
     initialStatsMd = initialMd;
   } else {
@@ -5852,7 +5857,23 @@ export function mountMarkdown(
     }
   }
 
+  function closestPaperAnchor(target: EventTarget | null): HTMLAnchorElement | null {
+    const el =
+      target instanceof Element
+        ? target
+        : target instanceof Node
+          ? target.parentElement
+          : null;
+    const a = el?.closest("a") ?? null;
+    return a && paper.contains(a) ? a : null;
+  }
+
   function onPaperMouseDown(e: MouseEvent): void {
+    if (e.button === 0 && (e.metaKey || e.ctrlKey) && closestPaperAnchor(e.target)) {
+      e.preventDefault();
+      return;
+    }
+
     const target = e.target as Element | null;
     if (!target) return;
 
@@ -5897,20 +5918,26 @@ export function mountMarkdown(
   }
 
   function onPaperClick(e: MouseEvent): void {
-    const target = e.target as Element | null;
-    if (!target) return;
-
-    const a = target.closest("a");
-    if (a && paper.contains(a)) {
+    const a = closestPaperAnchor(e.target);
+    if (a) {
       e.preventDefault();
       if (e.metaKey || e.ctrlKey) {
-        const safe = sanitizeMdUrl(a.getAttribute("href") ?? "");
-        if (safe !== "" && isHttpOrMailtoUrl(safe)) {
-          window.open(safe, "_blank", "noopener,noreferrer");
+        const rawHref = (a.getAttribute("href") ?? "").trim();
+        if (!rawHref) return;
+        if (hooks.onOpenLink) {
+          hooks.onOpenLink(rawHref, { inSplit: e.altKey });
+        } else {
+          const safe = sanitizeMdUrl(rawHref);
+          if (safe !== "" && isHttpOrMailtoUrl(safe)) {
+            window.open(safe, "_blank", "noopener,noreferrer");
+          }
         }
       }
       return;
     }
+
+    const target = e.target as Element | null;
+    if (!target) return;
 
     // Clicking padding around `.md-code-pre` focuses `.md-code-body`
     const pre = target.closest(".md-code-pre");
@@ -6052,23 +6079,35 @@ export function mountMarkdown(
 
     if (inSourcePane) {
       if (viewMode === "split") activeSplitSide = "source";
+      const linkHref = sourceEditor?.getLinkAtCoords(e.clientX, e.clientY) ?? undefined;
       hooks.onContextMenu?.(e, {
         inTable: false,
         inCodeBlock: false,
         inTask: false,
         sourceMode: true,
+        ...(linkHref ? { linkHref } : {}),
       });
       return;
     }
     if (viewMode === "split" && targetNode !== null && scroll.contains(targetNode)) {
       activeSplitSide = "preview";
     }
+    const targetEl =
+      targetNode instanceof Element
+        ? targetNode
+        : (targetNode?.parentElement ?? null);
+    const anchor = targetEl?.closest("a") ?? null;
+    const linkHref =
+      anchor && scroll.contains(anchor)
+        ? (anchor.getAttribute("href") ?? "").trim() || undefined
+        : undefined;
     if (largeMode) {
       hooks.onContextMenu?.(e, {
         inTable: false,
         inCodeBlock: false,
         inTask: false,
         sourceMode: false,
+        ...(linkHref ? { linkHref } : {}),
       });
       return;
     }
@@ -6079,6 +6118,7 @@ export function mountMarkdown(
       inCodeBlock: !!closestCodeBlock(node),
       inTask: listKindOfBlock(blk) === "task",
       sourceMode: false,
+      ...(linkHref ? { linkHref } : {}),
     });
   }
 

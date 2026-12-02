@@ -156,6 +156,13 @@ export function sanitizeMdUrl(raw: string): string {
     return "";
   }
 
+  if (scheme === "file:") {
+    if (/^file:\/\//i.test(cleaned)) {
+      return cleaned;
+    }
+    return "";
+  }
+
   if (scheme === "data:") {
     return SAFE_DATA_IMAGE_RE.test(cleaned) ? cleaned : "";
   }

@@ -5,6 +5,11 @@ import type {
   WebGroupColor,
   WebProvider,
 } from "./api";
+import {
+  GROUP_FILTER_ALL,
+  createGroupStrip,
+  resolveEffectiveGroupFilter,
+} from "./groupStrip";
 import { formatRelativeTime } from "./recent";
 import { ICONS, attachHoverMarquee, mountModal, openMenu, type MenuItem } from "./ui";
 import {
@@ -208,7 +213,7 @@ export function createWebDocsSidebar(
   let library: WebDocsLibrary = { groups: [], items: [] };
   let activeUrl: string | null = null;
   let query = "";
-  let selectedGroupId = "__all__";
+  let selectedGroupId = GROUP_FILTER_ALL;
   let selectedProvider: WebProvider | "all" = "all";
   let selectedTag = "";
   let destroyed = false;
@@ -218,6 +223,7 @@ export function createWebDocsSidebar(
   let currentFiltered: WebDocItem[] = [];
   let renderedCount = 0;
   let loadMoreBtn: HTMLButtonElement | null = null;
+  let activeStrip: ReturnType<typeof createGroupStrip> | null = null;
 
   containerEl.innerHTML = "";
 
@@ -226,15 +232,15 @@ export function createWebDocsSidebar(
 
   /* ---- Header ---- */
   const headEl = document.createElement("div");
-  headEl.className = "web-sb-head";
+  headEl.className = "sb-subhead web-sb-head";
 
   const openUrlBtn = document.createElement("button");
   openUrlBtn.type = "button";
-  openUrlBtn.className = "web-sb-new-url-btn";
+  openUrlBtn.className = "sb-primary-btn web-sb-new-url-btn";
   openUrlBtn.title = "打开网页链接 (⌘L)";
   openUrlBtn.dataset.tip = "打开网页链接 (⌘L)";
   const openUrlIcon = document.createElement("span");
-  openUrlIcon.className = "web-sb-btn-icon";
+  openUrlIcon.className = "sb-primary-btn-icon web-sb-btn-icon";
   openUrlIcon.innerHTML = ICONS.plus;
   const openUrlLabel = document.createElement("span");
   openUrlLabel.textContent = "打开链接 (⌘L)";
@@ -242,21 +248,13 @@ export function createWebDocsSidebar(
   openUrlBtn.onclick = () => opts.onOpenNewUrlModal();
 
   const headActions = document.createElement("div");
-  headActions.className = "web-sb-head-actions";
-
-  const newGroupBtn = makeSidebarIconBtn(ICONS.folder, "新建分组", () => {
-    openGroupPromptModal({
-      title: "新建分组",
-      confirmLabel: "创建",
-      onConfirm: (name, color) => opts.onCreateGroup(name, color),
-    });
-  });
+  headActions.className = "sb-subhead-actions web-sb-head-actions";
 
   const refreshBtn = makeSidebarIconBtn(ICONS.refresh, "刷新网页列表", () => {
     void opts.onRefresh();
   });
 
-  headActions.append(newGroupBtn, refreshBtn);
+  headActions.append(refreshBtn);
   headEl.append(openUrlBtn, headActions);
 
   /* ---- Search ---- */
@@ -283,6 +281,11 @@ export function createWebDocsSidebar(
 
   searchWrap.append(searchIcon, searchInput, searchClearBtn);
 
+  /* ---- Sticky Group Strip ---- */
+  const groupStripWrap = document.createElement("div");
+  groupStripWrap.className = "sb-group-strip-wrap";
+  setHidden(groupStripWrap, true);
+
   /* ---- Filters & Lists ---- */
   const scrollEl = document.createElement("div");
   scrollEl.className = "web-sb-scroll";
@@ -290,31 +293,28 @@ export function createWebDocsSidebar(
   const providerBar = document.createElement("div");
   providerBar.className = "web-sb-providers";
 
-  const groupsSection = document.createElement("div");
-  groupsSection.className = "web-sb-groups";
-
   const tagsSection = document.createElement("div");
   tagsSection.className = "web-sb-tags";
 
   const itemsSection = document.createElement("div");
   itemsSection.className = "web-sb-items";
 
-  scrollEl.append(providerBar, groupsSection, tagsSection, itemsSection);
+  scrollEl.append(providerBar, tagsSection, itemsSection);
 
   /* ---- Footer ---- */
   const footEl = document.createElement("div");
-  footEl.className = "web-sb-foot";
+  footEl.className = "sb-foot web-sb-foot";
 
   const clearHistoryBtn = document.createElement("button");
   clearHistoryBtn.type = "button";
-  clearHistoryBtn.className = "web-sb-clear-btn";
+  clearHistoryBtn.className = "sb-clear-btn web-sb-clear-btn";
   clearHistoryBtn.textContent = "清空未归类历史";
   clearHistoryBtn.onclick = () => {
     void opts.onClearHistory();
   };
   footEl.appendChild(clearHistoryBtn);
 
-  root.append(headEl, searchWrap, scrollEl, footEl);
+  root.append(headEl, searchWrap, groupStripWrap, scrollEl, footEl);
   containerEl.appendChild(root);
 
   function normalizedActiveCanonical(): string | null {
@@ -371,123 +371,51 @@ export function createWebDocsSidebar(
     }
   }
 
-  function renderGroups(): void {
-    groupsSection.innerHTML = "";
+  function renderGroupStrip(): void {
+    activeStrip?.destroy();
+    activeStrip = null;
+    groupStripWrap.innerHTML = "";
 
-    const groupCounts = new Map<string, number>();
-    let ungroupedCount = 0;
-    for (const item of library.items) {
-      if (!item.groupId) {
-        ungroupedCount += 1;
-      } else {
-        groupCounts.set(item.groupId, (groupCounts.get(item.groupId) ?? 0) + 1);
-      }
+    if (library.items.length === 0 && library.groups.length === 0) {
+      setHidden(groupStripWrap, true);
+      return;
     }
 
-    const addGroupRow = (
-      id: string,
-      label: string,
-      count: number,
-      optsRow?: { color?: WebGroupColor; group?: WebDocGroup }
-    ): void => {
-      const row = document.createElement("div");
-      row.className =
-        "web-group-row" + (selectedGroupId === id ? " is-active" : "");
-      row.setAttribute("role", "button");
-      row.tabIndex = 0;
-
-      const dot = document.createElement("span");
-      dot.className = "web-group-dot";
-      if (id === "__all__" || id === "__ungrouped__") {
-        dot.classList.add("is-system");
-      } else {
-        dot.style.backgroundColor = groupColorHex(optsRow?.color);
-      }
-
-      const nameEl = document.createElement("span");
-      nameEl.className = "web-group-name";
-      nameEl.textContent = label;
-
-      const countEl = document.createElement("span");
-      countEl.className = "web-group-count";
-      countEl.textContent = String(count);
-
-      row.append(dot, nameEl, countEl);
-      row.onclick = () => {
-        selectedGroupId = id;
+    setHidden(groupStripWrap, false);
+    activeStrip = createGroupStrip({
+      groups: library.groups,
+      items: library.items,
+      selectedGroupId,
+      compact: true,
+      onSelect: (gid) => {
+        selectedGroupId = gid;
         visibleItemLimit = SIDEBAR_PAGE_SIZE;
         renderBody();
-      };
-      row.onkeydown = (e) => {
-        if (e.key === "Enter" || e.key === " ") {
-          e.preventDefault();
-          selectedGroupId = id;
-          visibleItemLimit = SIDEBAR_PAGE_SIZE;
-          renderBody();
-        }
-      };
-
-      const group = optsRow?.group;
-      if (group) {
-        row.oncontextmenu = (e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          openMenu({ x: e.clientX, y: e.clientY }, [
-            {
-              label: "重命名",
-              icon: ICONS.edit,
-              onSelect: () => {
-                openGroupPromptModal({
-                  title: "重命名分组",
-                  confirmLabel: "保存",
-                  initialName: group.name,
-                  showColorPicker: false,
-                  onConfirm: (nextName) => opts.onRenameGroup(group, nextName),
-                });
-              },
-            },
-            {
-              label: "更改颜色",
-              icon: ICONS.palette,
-              onSelect: () => {
-                openGroupPromptModal({
-                  title: "更改分组颜色",
-                  confirmLabel: "应用",
-                  initialName: group.name,
-                  initialColor: group.color ?? "",
-                  showNameInput: false,
-                  onConfirm: (_name, color) => opts.onRecolorGroup(group, color),
-                });
-              },
-            },
-            { type: "sep" },
-            {
-              label: "删除分组",
-              icon: ICONS.trash,
-              danger: true,
-              onSelect: () => {
-                void opts.onDeleteGroup(group);
-              },
-            },
-          ]);
-        };
-      }
-
-      groupsSection.appendChild(row);
-    };
-
-    addGroupRow("__all__", "全部留痕", library.items.length);
-    addGroupRow("__ungrouped__", "未归类", ungroupedCount);
-
-    const sortedGroups = [...library.groups].sort(
-      (a, b) => a.order - b.order || a.createdAt - b.createdAt
-    );
-    for (const g of sortedGroups) {
-      addGroupRow(g.id, g.name, groupCounts.get(g.id) ?? 0, {
-        color: g.color,
-        group: g,
-      });
-    }
+      },
+      onCreateGroup: () => {
+        openGroupPromptModal({
+          title: "新建网页分组",
+          confirmLabel: "创建",
+          onConfirm: (name, color) => opts.onCreateGroup(name, color),
+        });
+      },
+      onRenameGroup: (group) => {
+        openGroupPromptModal({
+          title: "重命名分组",
+          confirmLabel: "保存",
+          initialName: group.name,
+          showColorPicker: false,
+          onConfirm: (nextName) => opts.onRenameGroup(group, nextName),
+        });
+      },
+      onRecolorGroup: (group, color) => {
+        void opts.onRecolorGroup(group, color);
+      },
+      onDeleteGroup: (group) => {
+        void opts.onDeleteGroup(group);
+      },
+    });
+    groupStripWrap.appendChild(activeStrip.el);
   }
 
   function renderTags(): void {
@@ -811,8 +739,8 @@ export function createWebDocsSidebar(
     const hasUngrouped = library.items.some((i) => !i.groupId);
     clearHistoryBtn.disabled = !hasUngrouped;
 
+    renderGroupStrip();
     renderProviders();
-    renderGroups();
     renderTags();
     renderItems();
   }
@@ -858,13 +786,7 @@ export function createWebDocsSidebar(
       if (nextActiveUrl !== undefined) {
         activeUrl = nextActiveUrl;
       }
-      if (
-        selectedGroupId !== "__all__" &&
-        selectedGroupId !== "__ungrouped__" &&
-        !library.groups.some((g) => g.id === selectedGroupId)
-      ) {
-        selectedGroupId = "__all__";
-      }
+      selectedGroupId = resolveEffectiveGroupFilter(selectedGroupId, library.groups);
       if (
         selectedProvider !== "all" &&
         !library.items.some((i) => i.provider === selectedProvider)
@@ -899,6 +821,8 @@ export function createWebDocsSidebar(
       destroyed = true;
       window.clearTimeout(searchTimer);
       scrollEl.removeEventListener("scroll", onScroll);
+      activeStrip?.destroy();
+      activeStrip = null;
       containerEl.innerHTML = "";
     },
   };

@@ -4,6 +4,7 @@ import type {
   FolderListing,
   Merge,
   Prefs,
+  SidebarMode,
   WebDocsLibrary,
   WebProvider,
 } from "./api";
@@ -69,7 +70,7 @@ export const store = {
   splitRatio: 0.5,
   folder: null as FolderListing | null,
   folderSidebarOpen: false,
-  sidebarMode: "folder" as "folder" | "web",
+  sidebarMode: "files" as SidebarMode,
   webDocs: { groups: [], items: [] } as WebDocsLibrary,
   prefs: {
     theme: "system",

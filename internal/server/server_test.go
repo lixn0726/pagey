@@ -2609,3 +2609,48 @@ func TestStandaloneServerRejectsCodeAndUnknownText(t *testing.T) {
 		}
 	}
 }
+
+func TestOpenPathCanonicalizeAndHomeExpansion(t *testing.T) {
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+
+	subDir := filepath.Join(homeDir, "notes", "sub")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	targetFile := writeTempFile(t, filepath.Join(homeDir, "notes"), "01.req.json", `{"ok":true}`)
+	dist := fstest.MapFS{"index.html": {Data: []byte("ok")}}
+	h := newWithPrefs(dist, true, nil, Hooks{}, "")
+
+	// 1. Absolute path with .. and . segments returns cleaned canonical Doc.Path.
+	dirtyAbs := filepath.Join(subDir, "..", ".", "01.req.json")
+	rec := doJSONReq(t, h, http.MethodPost, "/api/open", map[string]string{"path": dirtyAbs})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("open dirtyAbs status=%d: %s", rec.Code, rec.Body.String())
+	}
+	var doc office.Doc
+	if err := json.Unmarshal(rec.Body.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if doc.Path != targetFile {
+		t.Fatalf("doc.Path=%q, want canonical %q", doc.Path, targetFile)
+	}
+
+	// 2. ~/... expands in standalone mode.
+	rec = doJSONReq(t, h, http.MethodPost, "/api/open", map[string]string{"path": "~/notes/01.req.json"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("open ~/notes/01.req.json status=%d: %s", rec.Code, rec.Body.String())
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if doc.Path != targetFile {
+		t.Fatalf("doc.Path=%q, want expanded %q", doc.Path, targetFile)
+	}
+
+	// 3. Plain relative path still rejected with 400 "path must be absolute".
+	rec = doJSONReq(t, h, http.MethodPost, "/api/open", map[string]string{"path": "relative/a.json"})
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "path must be absolute") {
+		t.Fatalf("open relative path status=%d body=%s, want 400 path must be absolute", rec.Code, rec.Body.String())
+	}
+}

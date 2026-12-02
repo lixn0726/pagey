@@ -341,34 +341,88 @@ func TestPrefsStoreFolderHistoryAndSidebar(t *testing.T) {
 		t.Fatalf("RemoveRecentFolder(all=true) = %#v, want empty non-nil", got.RecentFolders)
 	}
 
-	// SidebarSide & SidebarWidth normalization & persistence.
+	// SidebarSide, SidebarWidth, SidebarOpen & SidebarMode normalization & persistence.
 	right := "right"
 	wSmall := 100
-	got = store.UpdatePatch(PrefsPatch{SidebarSide: &right, SidebarWidth: &wSmall})
-	if got.SidebarSide != "right" || got.SidebarWidth != 180 {
-		t.Fatalf("sidebar patch small = (%q, %d), want (right, 180)", got.SidebarSide, got.SidebarWidth)
+	openTrue := true
+	legacyMode := " FoLdEr "
+	got = store.UpdatePatch(PrefsPatch{SidebarSide: &right, SidebarWidth: &wSmall, SidebarOpen: &openTrue, SidebarMode: &legacyMode})
+	if got.SidebarSide != "right" || got.SidebarWidth != 180 || !got.SidebarOpen || got.SidebarMode != "folders" {
+		t.Fatalf("sidebar patch small = (%q, %d, %v, %q), want (right, 180, true, folders)", got.SidebarSide, got.SidebarWidth, got.SidebarOpen, got.SidebarMode)
 	}
 	badSide := "center"
 	wLarge := 900
-	got = store.UpdatePatch(PrefsPatch{SidebarSide: &badSide, SidebarWidth: &wLarge})
-	if got.SidebarSide != "right" || got.SidebarWidth != 480 {
-		t.Fatalf("sidebar patch large = (%q, %d), want (right, 480)", got.SidebarSide, got.SidebarWidth)
+	badMode := "bookmarks"
+	got = store.UpdatePatch(PrefsPatch{SidebarSide: &badSide, SidebarWidth: &wLarge, SidebarMode: &badMode})
+	if got.SidebarSide != "right" || got.SidebarWidth != 480 || !got.SidebarOpen || got.SidebarMode != "folders" {
+		t.Fatalf("sidebar patch large = (%q, %d, %v, %q), want (right, 480, true, folders)", got.SidebarSide, got.SidebarWidth, got.SidebarOpen, got.SidebarMode)
+	}
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{"files", "files"},
+		{"  FOLDERS ", "folders"},
+		{"WeB", "web"},
+		{"", ""},
+	} {
+		mode := tc.in
+		got = store.UpdatePatch(PrefsPatch{SidebarMode: &mode})
+		if got.SidebarMode != tc.want {
+			t.Fatalf("sidebarMode(%q) = %q, want %q", tc.in, got.SidebarMode, tc.want)
+		}
 	}
 	left := "left"
 	wValid := 300
-	got = store.UpdatePatch(PrefsPatch{SidebarSide: &left, SidebarWidth: &wValid})
-	if got.SidebarSide != "left" || got.SidebarWidth != 300 {
-		t.Fatalf("sidebar patch valid = (%q, %d), want (left, 300)", got.SidebarSide, got.SidebarWidth)
+	webMode := "web"
+	got = store.UpdatePatch(PrefsPatch{SidebarSide: &left, SidebarWidth: &wValid, SidebarOpen: &openTrue, SidebarMode: &webMode})
+	if got.SidebarSide != "left" || got.SidebarWidth != 300 || !got.SidebarOpen || got.SidebarMode != "web" {
+		t.Fatalf("sidebar patch valid = (%q, %d, %v, %q), want (left, 300, true, web)", got.SidebarSide, got.SidebarWidth, got.SidebarOpen, got.SidebarMode)
 	}
 	reloaded := newPrefsStore(prefsPath).Get()
-	if reloaded.SidebarSide != "left" || reloaded.SidebarWidth != 300 {
-		t.Fatalf("reloaded sidebar = (%q, %d), want (left, 300)", reloaded.SidebarSide, reloaded.SidebarWidth)
+	if reloaded.SidebarSide != "left" || reloaded.SidebarWidth != 300 || !reloaded.SidebarOpen || reloaded.SidebarMode != "web" {
+		t.Fatalf("reloaded sidebar = (%q, %d, %v, %q), want (left, 300, true, web)", reloaded.SidebarSide, reloaded.SidebarWidth, reloaded.SidebarOpen, reloaded.SidebarMode)
 	}
+
+	// Reload normalization for legacy "folder" and invalid values stored on disk.
+	rawDisk, err := os.ReadFile(prefsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var diskMap map[string]any
+	if err := json.Unmarshal(rawDisk, &diskMap); err != nil {
+		t.Fatal(err)
+	}
+	diskMap["sidebarMode"] = "folder"
+	diskBytes, err := json.Marshal(diskMap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(prefsPath, diskBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if reloadedLegacy := newPrefsStore(prefsPath).Get(); reloadedLegacy.SidebarMode != "folders" {
+		t.Fatalf("reloaded legacy sidebarMode = %q, want folders", reloadedLegacy.SidebarMode)
+	}
+	diskMap["sidebarMode"] = "invalid-mode"
+	diskBytes, err = json.Marshal(diskMap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(prefsPath, diskBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if reloadedInvalid := newPrefsStore(prefsPath).Get(); reloadedInvalid.SidebarMode != "" {
+		t.Fatalf("reloaded invalid sidebarMode = %q, want \"\"", reloadedInvalid.SidebarMode)
+	}
+
 	wZero := 0
 	emptySide := ""
-	got = store.UpdatePatch(PrefsPatch{SidebarSide: &emptySide, SidebarWidth: &wZero})
-	if got.SidebarSide != "" || got.SidebarWidth != 0 {
-		t.Fatalf("sidebar reset = (%q, %d), want (\"\", 0)", got.SidebarSide, got.SidebarWidth)
+	openFalse := false
+	emptyMode := ""
+	got = store.UpdatePatch(PrefsPatch{SidebarSide: &emptySide, SidebarWidth: &wZero, SidebarOpen: &openFalse, SidebarMode: &emptyMode})
+	if got.SidebarSide != "" || got.SidebarWidth != 0 || got.SidebarOpen || got.SidebarMode != "" {
+		t.Fatalf("sidebar reset = (%q, %d, %v, %q), want (\"\", 0, false, \"\")", got.SidebarSide, got.SidebarWidth, got.SidebarOpen, got.SidebarMode)
 	}
 }
 
@@ -514,14 +568,61 @@ func TestHTTPFolderAndSidebarEndpoints(t *testing.T) {
 		t.Fatalf("after remove all = %#v", prefs.RecentFolders)
 	}
 
-	// 5. /api/prefs sidebarSide & sidebarWidth.
-	rec = doJSONReq(t, hGUI, http.MethodPost, "/api/prefs", map[string]any{"sidebarSide": "right", "sidebarWidth": 320})
+	// 5. /api/prefs sidebarSide, sidebarWidth, sidebarOpen & sidebarMode.
+	rec = doJSONReq(t, hGUI, http.MethodPost, "/api/prefs", map[string]any{
+		"sidebarSide":  "right",
+		"sidebarWidth": 320,
+		"sidebarOpen":  true,
+		"sidebarMode":  "folder",
+	})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("prefs sidebar update = %d %s", rec.Code, rec.Body.String())
 	}
+	prefs = Prefs{}
 	_ = json.Unmarshal(rec.Body.Bytes(), &prefs)
-	if prefs.SidebarSide != "right" || prefs.SidebarWidth != 320 {
-		t.Fatalf("prefs sidebar = (%q, %d), want (right, 320)", prefs.SidebarSide, prefs.SidebarWidth)
+	if prefs.SidebarSide != "right" || prefs.SidebarWidth != 320 || !prefs.SidebarOpen || prefs.SidebarMode != "folders" {
+		t.Fatalf("prefs sidebar = (%q, %d, %v, %q), want (right, 320, true, folders)", prefs.SidebarSide, prefs.SidebarWidth, prefs.SidebarOpen, prefs.SidebarMode)
+	}
+	// Invalid sidebarMode is ignored while valid modes ("files", "web") apply and persist across reload.
+	rec = doJSONReq(t, hGUI, http.MethodPost, "/api/prefs", map[string]any{"sidebarMode": "unknown"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("prefs invalid sidebarMode = %d %s", rec.Code, rec.Body.String())
+	}
+	prefs = Prefs{}
+	_ = json.Unmarshal(rec.Body.Bytes(), &prefs)
+	if prefs.SidebarMode != "folders" || !prefs.SidebarOpen {
+		t.Fatalf("invalid sidebarMode altered state = (%v, %q), want (true, folders)", prefs.SidebarOpen, prefs.SidebarMode)
+	}
+	for _, mode := range []string{"files", "web"} {
+		rec = doJSONReq(t, hGUI, http.MethodPost, "/api/prefs", map[string]any{"sidebarMode": mode})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("prefs sidebarMode=%s = %d %s", mode, rec.Code, rec.Body.String())
+		}
+		prefs = Prefs{}
+		_ = json.Unmarshal(rec.Body.Bytes(), &prefs)
+		if prefs.SidebarMode != mode {
+			t.Fatalf("prefs sidebarMode = %q, want %q", prefs.SidebarMode, mode)
+		}
+	}
+	// Verify reload persistence via fresh handler backed by same prefsPath.
+	hReloaded := newWithPrefs(dist, true, nil, Hooks{}, prefsPath)
+	rec = doJSONReq(t, hReloaded, http.MethodGet, "/api/prefs", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("reloaded GET /api/prefs = %d %s", rec.Code, rec.Body.String())
+	}
+	prefs = Prefs{}
+	_ = json.Unmarshal(rec.Body.Bytes(), &prefs)
+	if !prefs.SidebarOpen || prefs.SidebarMode != "web" || prefs.SidebarSide != "right" || prefs.SidebarWidth != 320 {
+		t.Fatalf("reloaded HTTP prefs sidebar = (%q, %d, %v, %q), want (right, 320, true, web)", prefs.SidebarSide, prefs.SidebarWidth, prefs.SidebarOpen, prefs.SidebarMode)
+	}
+	rec = doJSONReq(t, hGUI, http.MethodPost, "/api/prefs", map[string]any{"sidebarOpen": false, "sidebarMode": "folders"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("prefs sidebar close = %d %s", rec.Code, rec.Body.String())
+	}
+	prefs = Prefs{}
+	_ = json.Unmarshal(rec.Body.Bytes(), &prefs)
+	if prefs.SidebarOpen || prefs.SidebarMode != "folders" {
+		t.Fatalf("prefs sidebar close = (%v, %q), want (false, folders)", prefs.SidebarOpen, prefs.SidebarMode)
 	}
 
 	// 6. /api/reveal with allowDir: true on dir vs omitted on dir.
